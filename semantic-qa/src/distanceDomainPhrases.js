@@ -31,6 +31,8 @@ const groups = [
   ['sacred thread', 'upanayanam', 'upanayana'],
   ['holy company', 'spiritual company', 'satsanga', 'satsang'],
   ['holy spirit', 'holy ghost'],
+  ['unanswered prayers', 'unanswered prayer', 'prayers go unanswered', 'prayer goes unanswered',
+    'prayers not yield any fruit', 'prayer not yield any fruit', 'prayers are not answered', 'prayer is not answered'],
 ];
 
 // First match the longest phrase at a position. "Great causal body" is an
@@ -87,4 +89,8 @@ function domainEvidence(concepts, positions) {
   return [matches / concepts.size, near / concepts.size];
 }
 
-module.exports = { domainConcepts, domainEvidence };
+function domainQueryPhrases(concepts) {
+  return [...concepts.keys()].flatMap(id => groups[id].filter(variant => variant.includes(' '))).slice(0, 10);
+}
+
+module.exports = { domainConcepts, domainEvidence, domainQueryPhrases };
