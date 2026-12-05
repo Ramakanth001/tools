@@ -401,6 +401,9 @@ function buildDiscoveryTexts(record, parsed = null) {
   const isMultiUnit = (parsed?.units?.length || 0) > 1;
   const singleUnitId = (!isMultiUnit && parsed?.units?.[0]?.answerUnitId) || null;
   if (record?.question) add(record.question, null, 'title');
+  if (record?.metadata?.reference_only === true && record.answer !== record.question) {
+    add(record.answer, null, 'reference');
+  }
   const isQa = record?.metadata?.source_type === 'qa';
   if (record?.metadata?.question_context) add(record.metadata.question_context, singleUnitId, isQa ? 'paired_question' : 'context');
   if (record?.metadata?.source_context) add(record.metadata.source_context, null);
@@ -456,6 +459,19 @@ function buildDiscoveryTexts(record, parsed = null) {
   }));
 }
 
+function parseRecordAnswerUnits(record) {
+  if (record.metadata?.reference_only) return { units: [], ignored: [], ambiguities: [] };
+  const context = String(record.metadata?.question_context || record.metadata?.source_context || '').trim();
+  return parseAnswerUnits({
+    sourceId: record.sourceId,
+    sourceType: record.metadata?.source_type || '',
+    question: [record.question, context].filter(Boolean).join('\n\n'),
+    text: record.answer,
+    language: record.metadata?.language || '',
+    author: record.metadata?.author || '',
+  });
+}
+
 module.exports = {
   explicitByline,
   isCitableSwamiUnit,
@@ -471,6 +487,7 @@ module.exports = {
   mergeOrphanLogicalSpans,
   nonCitableContextKind,
   parseAnswerUnits,
+  parseRecordAnswerUnits,
   sha256,
   storyCompleteness,
   trimRange,
