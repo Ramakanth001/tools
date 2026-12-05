@@ -7,8 +7,9 @@ const {
   RETRIEVAL_SCHEMA_VERSION,
 } = require('./core');
 const { embedTexts, testOllama } = require('./ollama');
-const { buildAnswerPassages, buildDiscoveryTexts, parseAnswerUnits } = require('./corpusStructure');
+const { buildAnswerPassages, buildDiscoveryTexts, parseRecordAnswerUnits } = require('./corpusStructure');
 const { clearIdfCache } = require('./distanceSearch');
+const { availableCheckpoint, embedFromCheckpoint } = require('./embeddingCheckpoint');
 
 const MAX_SINGLE_PASSAGE_RETRIES = 5;
 
@@ -53,6 +54,7 @@ function publicJob(job) {
     changed: job.changed,
     passages: job.passages,
     discoveryPassages: job.discoveryPassages,
+    reusedEmbeddings: job.reusedEmbeddings,
     ambiguousDocuments: job.ambiguousDocuments,
     total: job.total,
     percent: job.total ? Math.round((job.processed / job.total) * 100) : 0,
@@ -63,7 +65,7 @@ function publicJob(job) {
   };
 }
 
-function createSyncManager({ db = database, embed = embedTexts, probe = testOllama } = {}) {
+function createSyncManager({ db = database, embed = embedTexts, probe = testOllama, onIndexCommitted } = {}) {
   const jobs = new Map();
 
   function publish(job, event = 'status') {
@@ -103,15 +105,7 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
     const discovery = [];
     const aliases = [];
     for (const record of records) {
-      const questionContext = String(record.metadata?.question_context || record.metadata?.source_context || '').trim();
-      const parsed = parseAnswerUnits({
-        sourceId: record.sourceId,
-        sourceType: record.metadata?.source_type || '',
-        question: [record.question, questionContext].filter(Boolean).join('\n\n'),
-        text: record.answer,
-        language: record.metadata?.language || '',
-        author: record.metadata?.author || '',
-      });
+      const parsed = parseRecordAnswerUnits(record);
       if (parsed.ambiguities.length) {
         job.ambiguousDocuments += 1;
         log(job, `Excluded ${record.sourceId} from citable evidence: ${parsed.ambiguities.map((item) => item.reason).join('; ')}`);
@@ -151,11 +145,21 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
     };
   }
 
+  async function embedJobBatch(job, config, indexClient, options) {
+    if (!config.availableEmbeddings) return embed(options);
+    const saved = await embedFromCheckpoint(indexClient, {
+      digest: config.embeddingModelDigest, dimension: config.embeddingDimension, options, embed,
+    });
+    if (saved.reused && !job.reusedEmbeddings) log(job, 'Reusing embeddings from the stopped build by exact model and input match.');
+    job.reusedEmbeddings += saved.reused;
+    return saved.vectors;
+  }
+
   async function embedAndStagePassages(job, config, indexClient, tableName, rows, batchSize) {
     async function embedBatch(batch, singlePassageAttempt = 0) {
       throwIfCancelled(job);
       try {
-        return await embed({
+        return await embedJobBatch(job, config, indexClient, {
           baseUrl: config.ollamaBaseUrl,
           model: config.model,
           texts: batch.map((passage) => buildPassageEmbeddingText(passage, {
@@ -208,7 +212,7 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
     async function embedBatch(batch, singleAttempt = 0) {
       throwIfCancelled(job);
       try {
-        return await embed({
+        return await embedJobBatch(job, config, indexClient, {
           baseUrl: config.ollamaBaseUrl,
           model: config.model,
           texts: batch.map((item) => buildPassageEmbeddingText(item.text, {
@@ -257,6 +261,7 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
       log(job, `Testing Ollama model ${config.model}...`);
       const modelInfo = await probe({ baseUrl: config.ollamaBaseUrl, model: config.model });
       const dimension = Number(modelInfo.dimension);
+      config.embeddingDimension = dimension;
       config.embeddingModelDigest = modelInfo.digest || null;
       config.embeddingFormatVersion = embeddingFormatForModel(config.model);
 
@@ -265,6 +270,10 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
       await db.ensureCoreSchema(indexClient);
       const corpus = await db.getCorpus(indexClient);
       if (!corpus) throw new Error('Index is not initialized. Initialize it from the Index screen first.');
+      if (config.reuseCheckpoint) {
+        config.availableEmbeddings = await availableCheckpoint(indexClient, config.embeddingModelDigest);
+        if (config.availableEmbeddings) log(job, `Found ${config.availableEmbeddings} compatible checkpoint embeddings.`);
+      }
       if (job.mode === 'incremental' &&
           (corpus.embeddingModel !== config.model || Number(corpus.embeddingDimension) !== dimension ||
            corpus.embeddingFormatVersion !== config.embeddingFormatVersion ||
@@ -359,6 +368,10 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
       else await db.commitIncremental(indexClient, commitPayload);
       stageNames = null;
       try { clearIdfCache(); } catch { /* ignore */ }
+      if (onIndexCommitted) {
+        const connection = config.indexConnection;
+        void Promise.resolve().then(() => onIndexCommitted(connection)).catch(() => {});
+      }
 
       job.status = 'completed';
       job.finishedAt = new Date().toISOString();
@@ -405,6 +418,7 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
       changed: 0,
       passages: 0,
       discoveryPassages: 0,
+      reusedEmbeddings: 0,
       ambiguousDocuments: 0,
       total: 0,
       error: null,
