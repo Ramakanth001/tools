@@ -34,6 +34,25 @@ test('unpaired discovery and associated question strings cannot certify an answe
   assert.equal(discoveries.find((item) => item.kind === 'paired_question').answerUnitId, parsed.units[0].answerUnitId);
 });
 
+test('literal quotation lookup requires the quote in the displayed passage', () => {
+  const query = 'Where are the words "the soul is God"?';
+  const wrong = row('wrong', 'God is the soul of the universe.', 0.93);
+  const quote = row('wrong', 'Some people say the soul is God.', 0.72, { passageIndex: 1 });
+  const responseFor = (rows) => core.buildSearchResponse(core.rerankPassageMatches(rows, query, 1, 0.49), 0.49, query);
+  assert.equal(responseFor([wrong]).strongMatch, false);
+  assert.equal(responseFor([wrong, quote]).acceptedMatch.matchedPassages[0].text, quote.passageText);
+});
+
+test('passage admission happens before topK and applies to the displayed author', () => {
+  const query = 'What is devotion?';
+  const wrong = row('wrong', 'Devotion is love for God.', 0.99, { author: 'Devotee' });
+  const right = row('right', 'Devotion means directing your love toward God.', 0.85);
+  const responseFor = (rows) => core.buildSearchResponse(core.rerankPassageMatches(rows, query, 1, 0.49), 0.49, query);
+  assert.equal(responseFor([wrong, right]).acceptedMatch.sourceId, 'right');
+  const sibling = { ...right, sourceId: wrong.sourceId, passageIndex: 1 };
+  assert.equal(responseFor([wrong, sibling]).acceptedMatch.matchedPassages[0].author, 'Swami');
+});
+
 test('a source with several passages cannot crowd a stronger second source out of a database cap', () => {
   const rows = [
     row('first', 'A highly relevant teaching.', 0.95),
