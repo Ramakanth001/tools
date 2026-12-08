@@ -1085,7 +1085,7 @@ function classifyNormalizedSearchIntent(text) {
   if (!text) return 'general';
   if (/\b(?:difference|different|differ|distinction|compare|comparison|versus|vs|between)\b/u.test(text)) return 'comparison';
   if (/\b(?:who|identity of)\b/u.test(text)) return 'identity';
-  if (/\b(?:meaning|means|meant|definition|define|essence|interpretation|nature|what is|what are)\b/u.test(text)) return 'definition';
+  if (/\b(?:meaning|significance|means|meant|definition|define|essence|interpretation|nature|what is|what are|stands? for)\b/u.test(text)) return 'definition';
   if (/\b(?:why|reason|cause|because|due to)\b/u.test(text)) return 'causal';
   if (/\b(?:how to|how can|how should|method|practice|achieve|attain|overcome|become)\b/u.test(text)) return 'procedure';
   if (/^(?:is|are|can|could|do|does|did|should|would|will|may)\b/u.test(text)) return 'decision';
@@ -1101,7 +1101,7 @@ function namedAnswerTopics(subjects, intent) {
 
 const ANSWER_INTENT_MARKERS = Object.freeze({
   comparison: ['difference', 'different', 'whereas', 'while', 'unlike', 'on the other hand'],
-  definition: ['means', 'meaning', 'defined', 'definition', 'refers to', 'is called'],
+  definition: ['means', 'meaning', 'defined', 'definition', 'refers to', 'is called', 'indicate', 'represents', 'signifies', 'stands for'],
   causal: ['because', 'reason', 'due to', 'therefore', 'hence', 'since'],
   procedure: ['should', 'must', 'can', 'practice', 'follow', 'by doing', 'in order to'],
   decision: ['yes', 'no', 'should', 'should not', 'can', 'cannot'],
@@ -1522,6 +1522,12 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
   if (doc.english_passage_evidence?.verified) decisionReasons.push('Matching concepts in the cited passage');
 
   const sourceType = sourceTypeOf(doc.source_id, doc.metadata);
+  const passageStart = doc.matched_passage_start - doc.matched_answer_unit_start;
+  const passageText = doc.matched_passage_text;
+  const matchedPassage = passageText && Number.isInteger(passageStart) && passageStart >= 0
+    && origAnswerUnit.slice(passageStart, passageStart + passageText.length) === passageText
+    && (!evidence.phrases.length || passageContainsPhrases({ text: passageText }, evidence.phrases))
+    ? { start: passageStart, text: passageText } : null;
   return {
     sourceId: doc.source_id,
     sourceType,
@@ -1548,7 +1554,8 @@ function scoreDiscourse(doc, query, queryWords, contentWords, weightedPhrases, i
     answerUnitHash: doc.matched_answer_unit_hash || null,
     answerUnitText: origAnswerUnit || null,
     answerUnitStart: Number.isInteger(doc.matched_answer_unit_start) ? doc.matched_answer_unit_start : null,
-    alignedQuestion: alignedQuestion && queryIntent === 'causal',
+    matchedPassage,
+    alignedQuestion: alignedQuestion && (queryIntent === 'causal' || queryIntent === 'definition' && intentAlignment.answerAligned),
     normSwamiSpeech,
   };
 }
@@ -2669,19 +2676,21 @@ async function searchDistanceCorpus(pool, {
     const snippetSource = match.answerUnitText;
     if (!snippetSource || !Number.isInteger(match.answerUnitStart)) continue;
     const passageTerms = match.alignedQuestion ? relatedWords : [];
+    const displayedText = match.matchedPassage?.text || snippetSource;
+    const displayedStart = match.matchedPassage?.start || 0;
     const { snippetText, targetPassage, passageOffset } = extractMultiSentenceSnippet(
-      snippetSource,
+      displayedText,
       passageTerms.length ? [...new Set([...contentWords, ...passageTerms])] : contentWords,
       weightedPhrases,
-      snippetSource,
+      displayedText,
       focusedTopics,
       evidence.phrases
     );
-    if (snippetSource.slice(passageOffset.start, passageOffset.end) !== passageOffset.text) continue;
+    if (displayedText.slice(passageOffset.start, passageOffset.end) !== passageOffset.text) continue;
     const adjusted = {
       ...passageOffset,
-      start: match.answerUnitStart + passageOffset.start,
-      end: match.answerUnitStart + passageOffset.end,
+      start: match.answerUnitStart + displayedStart + passageOffset.start,
+      end: match.answerUnitStart + displayedStart + passageOffset.end,
     };
     if (match.answer && match.answer.slice(adjusted.start, adjusted.end) !== adjusted.text) continue;
     match.snippet = snippetText;
@@ -2691,6 +2700,7 @@ async function searchDistanceCorpus(pool, {
     delete match.answer;
     delete match.answerUnitText;
     delete match.answerUnitStart;
+    delete match.matchedPassage;
     delete match.normSwamiSpeech;
     delete match.alignedQuestion;
     finalMatches.push(match);

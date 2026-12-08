@@ -1,7 +1,7 @@
 const { searchDistanceCorpus } = require('./distanceSearch');
 const { createLexicalRanker } = require('./distanceLexicalRanker');
-const { prepareEnglishBodyIndex } = require('./distanceEnglishBody');
-const { prepareGroundedPassageIndex } = require('./distanceEnglishPassages');
+const { prepareEnglishBodyIndex, clearEnglishBodyCache } = require('./distanceEnglishBody');
+const { prepareGroundedPassageIndex, clearEnglishPassageCache } = require('./distanceEnglishPassages');
 const model = require('../data/distance-english-lexical-model.json');
 
 function createDistanceSearchService({ search = searchDistanceCorpus, useEnglish = true } = {}) {
@@ -12,21 +12,41 @@ function createDistanceSearchService({ search = searchDistanceCorpus, useEnglish
     experimentalEnglishPassages: true,
     lexicalRanker: createLexicalRanker({ ...model, protectStrongQuestion: true }),
   } : null;
-  return {
-    invalidate() {
-      englishOptions?.lexicalRanker.clear();
-    },
-    async prepare(pool) {
-      if (!englishOptions || !pool) return;
-      // These loaders read the full corpus. Building them together competes for
-      // PostgreSQL CPU and can time out before any of the caches is ready.
+  let preparations = new WeakMap();
+
+  function prepare(pool) {
+    if (!englishOptions || !pool) return;
+    const existing = preparations.get(pool);
+    if (existing) return existing.promise;
+    const entry = { ready: false };
+    // Whole-corpus loads compete for PostgreSQL CPU. Finish each cache before starting the next.
+    entry.promise = (async () => {
       await prepareGroundedPassageIndex(pool);
       await prepareEnglishBodyIndex(pool);
       await englishOptions.lexicalRanker.prepare(pool);
+      entry.ready = true;
+    })().catch(error => {
+      if (preparations.get(pool) === entry) preparations.delete(pool);
+      throw error;
+    });
+    preparations.set(pool, entry);
+    return entry.promise;
+  }
+
+  return {
+    invalidate() {
+      preparations = new WeakMap();
+      clearEnglishPassageCache();
+      clearEnglishBodyCache();
+      englishOptions?.lexicalRanker.clear();
     },
+    prepare,
     async searchDistanceCorpus(pool, request) {
       let rankingFallback;
-      if (pool && englishOptions) {
+      if (pool && englishOptions && typeof pool.connect === 'function' && !preparations.get(pool)?.ready) {
+        void prepare(pool).catch(() => {});
+        rankingFallback = 'english_warming_up';
+      } else if (pool && englishOptions) {
         try {
           const result = await search(pool, { ...request, ...englishOptions });
           if (result.timings?.englishGroundingUnavailable) {

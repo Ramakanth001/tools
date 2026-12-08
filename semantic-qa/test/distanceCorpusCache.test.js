@@ -5,6 +5,21 @@ const path = require('node:path');
 const { tmpdir } = require('node:os');
 const { createDistanceCorpusCache } = require('../src/distanceCorpusCache');
 
+test('long corpus loads use a separate read-only transaction and release the connection', async () => {
+  const statements = [];
+  const client = { async query(sql) { statements.push(sql); }, release() { statements.push('release'); } };
+  const pool = { async query() { return { rows: [{ answer_version: 'a1', record_version: 'r1' }] }; },
+    async connect() { return client; } };
+  const cache = createDistanceCorpusCache(async connection => {
+    assert.equal(connection, client);
+    await connection.query('load corpus');
+    return 'index';
+  });
+  assert.equal(await cache.get(pool), 'index');
+  assert.deepEqual(statements, ['BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY',
+    "SET LOCAL statement_timeout = '120s'", 'load corpus', 'COMMIT', 'release']);
+});
+
 test('cache expiration checks the corpus version and rebuilds only after its data changes', async () => {
   let version = 'first';
   let clock = 0;

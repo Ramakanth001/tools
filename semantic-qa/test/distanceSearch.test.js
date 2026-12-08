@@ -425,6 +425,8 @@ test('scoreDiscourse rewards an intent-aligned paired question and causal answer
     matched_answer_unit_text: 'God permits suffering because karma produces the fruit of deeds.',
     matched_answer_unit_id: 'aligned:1',
     matched_discovery_text: 'Why does God permit suffering?',
+    matched_passage_start: 0,
+    matched_passage_text: 'God permits suffering because karma produces the fruit of deeds.',
   }, query, queryWords, contentWords, weightedPhrases, idfMap, subjects, intents);
   const topical = distanceSearch.scoreDiscourse({
     ...base,
@@ -437,6 +439,7 @@ test('scoreDiscourse rewards an intent-aligned paired question and causal answer
   assert.ok(aligned.totalScore > topical.totalScore);
   assert.ok(aligned.intentScore > topical.intentScore);
   assert.ok(aligned.minimalSpanScore > 0);
+  assert.equal(aligned.matchedPassage.text, aligned.answerUnitText);
 });
 
 test('scoreDiscourse enforces title authority tiers and does not return rawDoc', () => {

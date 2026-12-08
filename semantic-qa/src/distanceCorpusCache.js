@@ -73,6 +73,24 @@ async function corpusVersion(pool) {
     ? JSON.stringify([version.database_id, version.answer_version, version.record_version]) : null;
 }
 
+async function loadCorpus(pool, load) {
+  if (typeof pool.connect !== 'function') return load(pool);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    // Whole-corpus indexing can outlast the interactive query timeout on a cold database.
+    await client.query("SET LOCAL statement_timeout = '120s'");
+    const result = await load(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 function createDistanceCorpusCache(load, { now = Date.now, name, directoryFor = pool => storageKeys.get(pool) } = {}) {
   let entries = new WeakMap();
   function get(pool) {
@@ -90,7 +108,7 @@ function createDistanceCorpusCache(load, { now = Date.now, name, directoryFor = 
       const file = directory && path.join(directory, `${name}.v8`);
       const signature = file && version !== null ? await snapshotSignature(version).catch(() => null) : null;
       const snapshot = signature ? await loadSnapshot(file, signature).catch(() => undefined) : undefined;
-      const index = snapshot ?? await load(pool);
+      const index = snapshot ?? await loadCorpus(pool, load);
       const confirmed = version === null ? null : await corpusVersion(pool).catch(() => null);
       entry.version = confirmed === version ? confirmed : null;
       entry.expiresAt = confirmed === version ? now() + CACHE_TTL_MS : now();
