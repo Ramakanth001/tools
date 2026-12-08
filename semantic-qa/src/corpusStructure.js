@@ -112,11 +112,13 @@ function parseAnswerUnits({ text: input, sourceId = '', sourceType = '', questio
   const replyEvents = events.filter((event) => event.role === 'swami_reply');
   const questionEvents = events.filter((event) => event.role === 'devotee_question');
   const otherSpeakerEvents = events.filter((event) => event.role === 'other_speaker');
+  const isQa = String(sourceType).toLowerCase() === 'qa';
   const units = [];
   const ignored = [];
   const ambiguities = [];
 
-  if (String(sourceType).toLowerCase() === 'qa') {
+  if (isQa && !events.length && isCitableSwamiUnit({ author: SWAMI_AUTHOR, text })
+    && /^(?:(?:Shri|Sri)\s+)?(?:Datta\s*Swami|Swami)$/iu.test(resolvedAuthor)) {
     const span = trimRange(text, 0, text.length);
     if (span.text) {
       units.push({
@@ -144,6 +146,11 @@ function parseAnswerUnits({ text: input, sourceId = '', sourceType = '', questio
         reason: 'speaker-marked discourse has no recognized Swami reply marker',
         offsets: otherSpeakerEvents.map((event) => event.start),
       });
+      return { units, ignored, ambiguities, author: resolvedAuthor };
+    }
+    if (isQa && questionEvents.length) {
+      ambiguities.push({ sourceId, reason: 'speaker-marked Q&A has no recognized Swami reply',
+        offsets: questionEvents.map((event) => event.start) });
       return { units, ignored, ambiguities, author: resolvedAuthor };
     }
     const paragraphs = paragraphSpans(text, 0, text.length);
@@ -405,13 +412,15 @@ function buildDiscoveryTexts(record, parsed = null) {
     add(record.answer, null, 'reference');
   }
   const isQa = record?.metadata?.source_type === 'qa';
-  if (record?.metadata?.question_context) add(record.metadata.question_context, singleUnitId, isQa ? 'paired_question' : 'context');
+  const standaloneQa = isQa && parsed?.units?.length === 1 && !parsed.ignored?.some(item => item.role === 'devotee_question');
+  if (record?.metadata?.question_context) add(record.metadata.question_context, standaloneQa ? singleUnitId : null,
+    standaloneQa ? 'paired_question' : 'context');
   if (record?.metadata?.source_context) add(record.metadata.source_context, null);
   for (const unit of parsed?.units || []) {
     if (unit.associatedQuestion) {
       const hasParsedQuestion = (parsed?.ignored || []).some((item) => item.role === 'devotee_question' &&
         (item.text.includes(unit.associatedQuestion) || unit.associatedQuestion.includes(item.text)));
-      add(unit.associatedQuestion, unit.answerUnitId, isQa || hasParsedQuestion ? 'paired_question' : 'context');
+      add(unit.associatedQuestion, unit.answerUnitId, standaloneQa || hasParsedQuestion ? 'paired_question' : 'context');
     }
     const displayText = String(record?.answer || '');
     for (const span of paragraphSpans(displayText, unit.start, unit.end)) {

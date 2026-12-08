@@ -171,7 +171,7 @@ test('the final response order preserves an explicit quote identity constraint',
 test('current embedding formats include distinct source context and retain the EmbeddingGemma prompts', () => {
   assert.equal(GENERIC_EMBEDDING_FORMAT, 'generic-contextual-v4');
   assert.equal(EMBEDDINGGEMMA_FORMAT, 'embeddinggemma-asymmetric-v4');
-  assert.equal(RETRIEVAL_SCHEMA_VERSION, 'answer-unit-v7');
+  assert.equal(RETRIEVAL_SCHEMA_VERSION, 'answer-unit-v8');
   assert.equal(
     buildDocumentEmbeddingText('Who is Ada?', 'Ada was a mathematician.', {
       model: 'embeddinggemma',

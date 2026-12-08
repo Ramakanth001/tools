@@ -8,7 +8,7 @@ const LEGACY_EMBEDDING_FORMAT = 'legacy-v1';
 const GENERIC_EMBEDDING_FORMAT = 'generic-contextual-v4';
 const EMBEDDINGGEMMA_FORMAT = 'embeddinggemma-asymmetric-v4';
 const LEGACY_EMBEDDINGGEMMA_FORMAT = 'embeddinggemma-asymmetric-v2';
-const RETRIEVAL_SCHEMA_VERSION = 'answer-unit-v7';
+const RETRIEVAL_SCHEMA_VERSION = 'answer-unit-v8';
 
 const SEARCH_STOP_WORDS = new Set([
   'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'can', 'could', 'did', 'do', 'does', 'for', 'from',
@@ -153,7 +153,9 @@ function passageContainsPhrases(passage, phrases) {
 
 function requestedTaskEvidence(query, queryTokens = significantTokens(query), requireClause = false) {
   if (/\b(?:bla\s+bla|word\s+salad|random\s+text|asdf|qwer|zxcv|gibberish)\b/iu.test(query)) return () => false;
-  if (!requireClause && !/\b(?:temperature|degrees?|watts?|voltage|lumens|diameter|radius|orbital|dosage|boil|cook|bake|heat|warm|cool|freeze|melt|weld|extinguish|ignite|puncture|tyre|tire|gasoline|battery|effluent|scalpel|tuberculosis|insulin|antibiotic|refrigerator|mileage|engine|sahara|desert|chemical|stadium|arena|illuminate|illumination|lighting|appliance|generator)\b/iu.test(query)) return null;
+  const literalService = /\b(?:warrant(?:y|ies)|replacement part|timetable|departure time|arrival time)\b/iu.test(query)
+    || /\b(?:bus|train|flight|ferry)\b.*\b(?:departs?|arrives?|schedules?)\b/iu.test(query);
+  if (!requireClause && !literalService && !/\b(?:temperature|degrees?|watts?|voltage|lumens|diameter|radius|orbital|dosage|boil|cook|bake|heat|warm|cool|freeze|melt|weld|extinguish|ignite|puncture|tyre|tire|gasoline|battery|effluent|scalpel|tuberculosis|insulin|antibiotic|refrigerator|mileage|engine|sahara|desert|chemical|stadium|arena|illuminate|illumination|lighting|appliance|generator)\b/iu.test(query)) return null;
   const requested = queryTokens.filter(token => !['use', 'using', 'suitable', 'provide', 'based'].includes(token));
   const coverage = conceptCoverageFor(requested);
   return (passage, questions = [], exact = false) => exact
@@ -571,6 +573,7 @@ function rerankPassageMatches(rows, query, limit = 5, threshold = null) {
   const queryTokens = significantTokens(cleanQuery);
   const framedTopic = /^\s*(?:a\s+)?(?:question|query)\s+(?:on|about|regarding)\s+(.+?)\s*[?.!]?\s*$/iu.exec(query);
   const broadTopic = framedTopic && significantTokens(framedTopic[1]).length <= 1;
+  const topicCoverage = broadTopic ? conceptCoverageFor(significantTokens(framedTopic[1])) : null;
   const checkTask = requestedTaskEvidence(query, queryTokens);
   const checkDoctrine = namedDoctrineEvidence(query);
   const namedEvent = explicitPhrases.length ? null : namedEventFor(query);
@@ -692,6 +695,7 @@ function rerankPassageMatches(rows, query, limit = 5, threshold = null) {
       Number(isDisplayable(right)) - Number(isDisplayable(left)) ||
       (literalQuoteLookup ? 0 : Number(right.isExact) - Number(left.isExact)) ||
       Number(quoted.has(right)) - Number(quoted.has(left)) ||
+      (topicCoverage ? topicCoverage(right.text) - topicCoverage(left.text) : 0) ||
       (onNamedDoctrine ? Number(onNamedDoctrine.has(right)) - Number(onNamedDoctrine.has(left)) : 0) ||
       (practiceEvidence ? practiceEvidence.get(right) - practiceEvidence.get(left) : 0) ||
       (eventEvidence ? eventEvidence.get(right) - eventEvidence.get(left) : 0) ||
@@ -763,6 +767,8 @@ function rerankPassageMatches(rows, query, limit = 5, threshold = null) {
         decisionActionMissing,
         taskSupported,
         authorSupported,
+        topicRelevance: topicCoverage && authorSupported
+          ? 2 * topicCoverage(best.text) + topicCoverage(best.associatedQuestion) + topicCoverage(representative.question) : 0,
         countedSubject,
         namedEvent: eventStrength,
         definedPractices: practiceStrength,
@@ -898,6 +904,8 @@ function orderMatches(rows, query = '', threshold = null) {
     .sort((a, b) => {
       if (numericThreshold !== null) {
         if (a.accepted !== b.accepted) return Number(b.accepted) - Number(a.accepted);
+        const topicDifference = (b.row.rankingSignals?.topicRelevance || 0) - (a.row.rankingSignals?.topicRelevance || 0);
+        if (topicDifference) return topicDifference;
         const practiceDifference = (b.row.rankingSignals?.definedPractices || 0) - (a.row.rankingSignals?.definedPractices || 0);
         if (practiceDifference) return practiceDifference;
         const aEligible = a.score >= numericThreshold;
