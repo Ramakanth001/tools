@@ -1,4 +1,4 @@
-const { isCitableSwamiUnit } = require('./corpusStructure');
+const { isCitableSwamiUnit, sha256 } = require('./corpusStructure');
 const {
   extractRequestedPhrases: extractQuotedPhrases,
   explicitlyQuotedPhrases,
@@ -484,7 +484,9 @@ async function buildSemanticSummary({
     .slice(0, clampInteger(maxLines, 1, MAX_LINES, DEFAULT_MAX_LINES));
   const displayedExact = Boolean(selectedCandidates[0]?.exactQaDiscovery);
   const evidence = selectedCandidates
-    .map(({ exactQaDiscovery: _exactQaDiscovery, ...item }, index) => ({ ...item, evidenceNumber: index + 1 }));
+    .map(({ exactQaDiscovery: _exactQaDiscovery, ...item }, index) => ({
+      ...item, textHash: sha256(item.text), evidenceNumber: index + 1,
+    }));
   if (!evidence.length) return {
     relevantMatches: [],
     summary: { status: 'not_available', mode: SUMMARY_MODE, reason: 'no_complete_swami_evidence', evidence: [] },

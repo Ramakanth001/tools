@@ -5,7 +5,7 @@ const { requireToolDep } = require('../requireToolDep');
 const core = require('../src/core');
 const { registerSemanticQaRoutes } = require('../src/registerRoutes');
 const { buildSemanticSummary } = require('../src/semanticSummary');
-const { parseAnswerUnits, buildDiscoveryTexts } = require('../src/corpusStructure');
+const { parseAnswerUnits, buildDiscoveryTexts, buildAnswerPassages } = require('../src/corpusStructure');
 
 function row(sourceId, text, similarity, extra = {}) {
   return { sourceId, question: 'General discourse', answer: text, answerUnitId: `${sourceId}:answer:1`,
@@ -20,6 +20,26 @@ test('threshold and phrase precedence are applied before ranking limits', () => 
   ];
   const ranked = core.rerankPassageMatches(rows, 'What does "quoted phrase" mean?', 1, 0.45);
   assert.equal(ranked[0].sourceId, 'strong');
+});
+
+test('mixed-speaker Q&A cannot put a devotee question in a Swami citation', () => {
+  const answer = 'Question: Prayer should produce wealth, correct?\n\nSwami replied: Prayer is devotion.\n\nQuestion: Is love a bargain?\n\nSwami replied: Love expects nothing.';
+  const parsed = parseAnswerUnits({ sourceId: 'qa:409', sourceType: 'qa', question: 'Two questions', text: answer });
+  assert.deepEqual(parsed.units.map(unit => unit.text), ['Prayer is devotion.', 'Love expects nothing.']);
+  assert.ok(buildAnswerPassages(answer, parsed.units).every(p => !/wealth|bargain/u.test(p.citationText)));
+  const discoveries = buildDiscoveryTexts({ sourceId: 'qa:409', question: 'Two questions', answer,
+    metadata: { source_type: 'qa', question_context: 'The devotee introduces both topics' } }, parsed);
+  assert.equal(discoveries.find(p => p.text === 'Prayer should produce wealth, correct?').answerUnitId, parsed.units[0].answerUnitId);
+  assert.equal(discoveries.find(p => p.text === 'The devotee introduces both topics').answerUnitId, null);
+});
+
+test('a framed topic ranks explicit passage coverage without claiming a direct answer', () => {
+  const query = 'Question on rigidity';
+  const rows = [row('unrelated', 'Maintain faith and perform your duties diligently.', .92),
+    row('related', 'Rigidity in a good action can increase devotion.', .55)];
+  const response = core.buildSearchResponse(core.rerankPassageMatches(rows, query, 1, .49), .49, query);
+  assert.equal(response.matches[0].sourceId, 'related');
+  assert.equal(response.strongMatch, false);
 });
 
 test('unpaired discovery and associated question strings cannot certify an answer', () => {
