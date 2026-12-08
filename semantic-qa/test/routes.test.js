@@ -834,7 +834,7 @@ test('distance search reuses results only for the same corpus revision and scope
   }, {
     database: {
       withDistancePool: async (_connection, search) => search(pool),
-      getCorpus: async () => ({ updatedAt: new Date(revision), recordCount: 1 }),
+      getCorpus: async () => ({ updatedAt: new Date(revision), recordCount: 1, retrievalSchemaVersion: RETRIEVAL_SCHEMA_VERSION }),
     },
     distanceSearch: {
       searchDistanceCorpus: async () => {

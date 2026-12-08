@@ -20,20 +20,24 @@ function sourceOptions(runtime) {
 
 function sourceReaderRequest(location, reference) {
   if (!reference) return null;
-  const [sourceId, startText, endText] = location.searchParams.get('passage')?.split(',') || [];
+  const passage = location.searchParams.get('passage');
+  const parts = passage?.split(',') || [];
+  const [startText, endText, textHash] = parts.splice(-3);
+  const sourceId = parts.join(',');
   const start = Number(startText);
   const end = Number(endText);
-  const highlights = sourceId && Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end > start
-    ? [{ sourceId, start, end, label: 'Matching passage' }] : [];
+  const highlights = sourceId && /^[0-9a-f]{64}$/u.test(textHash || '') && Number.isSafeInteger(start)
+    && Number.isSafeInteger(end) && start >= 0 && end > start
+    ? [{ sourceId, start, end, textHash, label: 'Matching passage' }] : [];
   const saved = window.history.state?.sourceReader;
   if (saved?.reference === reference) return saved;
-  return { reference, highlights };
+  return { reference, highlights, legacyPassage: Boolean(passage && !highlights.length) };
 }
 
 function sourceReaderUrl(runtime, segments, query, request) {
-  const first = request.highlights?.find(({ sourceId, start, end }) => sourceId && Number.isSafeInteger(start) && Number.isSafeInteger(end) && end > start);
+  const first = request.highlights?.find(({ sourceId, start, end, textHash }) => sourceId && textHash && Number.isSafeInteger(start) && Number.isSafeInteger(end) && end > start);
   return toolUrl(runtime.homePath, [...segments, 'sources', request.reference], {
-    ...query, passage: first ? `${first.sourceId},${first.start},${first.end}` : '',
+    ...query, passage: first ? `${first.sourceId},${first.start},${first.end},${first.textHash}` : '',
   });
 }
 
@@ -274,35 +278,10 @@ function DiscourseReaderView({ runtime, indexConnection, request, onBack }) {
     })
       .then((value) => {
         if (active) {
-          let doc = value.document;
-          // Fallback: If no highlights mapped, locate targetText in full reconstructed text
-          if (doc && (!doc.highlights || doc.highlights.length === 0) && request.targetText && doc.text) {
-            const rawTarget = request.targetText.replace(/\.\.\./g, ' ').replace(/\s+/g, ' ').trim();
-            let idx = doc.text.indexOf(rawTarget);
-            let matchLen = rawTarget.length;
-            if (idx === -1 && rawTarget.length > 50) {
-              const prefix = rawTarget.slice(0, 50);
-              idx = doc.text.indexOf(prefix);
-              matchLen = prefix.length;
-            }
-            if (idx !== -1) {
-              doc = {
-                ...doc,
-                highlights: [{
-                  start: idx,
-                  end: idx + matchLen,
-                  label: 'Matching snippet passage',
-                  isTargetSnippet: true,
-                }]
-              };
-            }
-          } else if (doc && doc.highlights && doc.highlights.length > 0) {
-            doc = {
-              ...doc,
-              highlights: doc.highlights.map((h, i) => i === 0 ? { ...h, isTargetSnippet: true } : h)
-            };
-          }
-          setDocumentResult(doc);
+          const doc = value.document;
+          setDocumentResult(doc && { ...doc,
+            highlights: doc.highlights?.map((h, i) => i === 0 ? { ...h, isTargetSnippet: true } : h),
+          });
           setBusy(false);
         }
       })
@@ -316,7 +295,7 @@ function DiscourseReaderView({ runtime, indexConnection, request, onBack }) {
   }, [request, runtime.apiBasePath, indexConnection]);
 
   useEffect(() => {
-    if (documentResult?.sourceType === 'qa' || !documentResult?.highlights?.length) return;
+    if (!documentResult?.highlights?.length) return;
     const timer = setTimeout(() => {
       const el = document.getElementById('target-discourse-passage') ||
                  document.getElementById('evidence-highlight-0') ||
@@ -333,8 +312,6 @@ function DiscourseReaderView({ runtime, indexConnection, request, onBack }) {
   const questionText = isQuestion ? String(documentResult.metadata?.question_context || '').trim() : '';
   const heading = documentResult?.title || request.title || 'Source document';
   const showQuestionText = questionText && questionText.replace(/\s+/gu, ' ') !== heading.replace(/\s+/gu, ' ');
-  const answerHeading = documentResult?.metadata?.author === 'Swami' && !documentResult.metadata.reference_only
-    ? 'Swami’s answer' : 'Answer';
 
   return (
     <article className="qa-reader-page" aria-label={isQuestion ? 'Question and answer reader' : 'Source document reader'}>
@@ -386,7 +363,9 @@ function DiscourseReaderView({ runtime, indexConnection, request, onBack }) {
               <div className="qa-reader-divider" />
             </header>
 
-            {isQuestion ? <h2 className="qa-reader-badge">{answerHeading}</h2> : null}
+            {isQuestion ? <h2 className="qa-reader-badge">Source text</h2> : null}
+            {documentResult.unverifiedHighlights || request.legacyPassage
+              ? <p role="status" className="hint">The linked passage could not be verified in this version of the source.</p> : null}
             <HighlightedDocument text={documentResult.text} highlights={documentResult.highlights} />
 
             <footer className="qa-reader-footer">
@@ -504,7 +483,7 @@ function DeepSummary({ question, searchMode, job, onOpenDocument, onCancel }) {
       <div className="qa-deep-article">{(result.paragraphs || []).map((paragraph, index) => <p key={index}>{paragraph.text}</p>)}</div>
       <details className="qa-deep-evidence"><summary>Evidence ({result.evidence.length})</summary><ol className="qa-summary-lines">{result.evidence.map((item) => <li key={item.evidenceNumber}>
         <div className="qa-evidence-heading">
-          <div><span className="qa-evidence-title-label">{evidenceTitleLabel(item)}</span><button className="qa-evidence-title" type="button" onClick={() => onOpenDocument({ reference: item.sourceGroup || item.sourceId, title: evidenceSourceTitle(item), highlights: [{ sourceId: item.sourceId, start: item.start, end: item.end, evidenceNumber: item.evidenceNumber, label: `Evidence ${item.evidenceNumber}` }] })}>[{item.evidenceNumber}] {evidenceSourceTitle(item)}</button></div>
+          <div><span className="qa-evidence-title-label">{evidenceTitleLabel(item)}</span><button className="qa-evidence-title" type="button" onClick={() => onOpenDocument({ reference: item.sourceGroup || item.sourceId, title: evidenceSourceTitle(item), highlights: [{ sourceId: item.sourceId, start: item.start, end: item.end, expectedText: item.text, textHash: item.contentHash, evidenceNumber: item.evidenceNumber, label: `Evidence ${item.evidenceNumber}` }] })}>[{item.evidenceNumber}] {evidenceSourceTitle(item)}</button></div>
           <span className="hint">Source {item.sourceId}</span>
         </div>
         <div className="qa-summary-text">{item.text}</div>
@@ -563,6 +542,8 @@ function SemanticDiscourseCard({ match, originalIdx, query, onOpenDocument, hasA
         sourceId: String(match.sourceId),
         start: bestPassage.start,
         end: bestPassage.end,
+        expectedText: bestPassage.text,
+        textHash: bestPassage.textHash,
         label: 'Best matching passage',
       }] : [],
     });
@@ -660,7 +641,7 @@ function GroundedSummary({ summary, relevantMatches, onOpenDocument, searchMode 
             <div className="qa-summary-text">{item.text}</div>
             <div className="qa-summary-citation">
               <span className="badge">Evidence {item.evidenceNumber ?? index + 1}</span>
-              <button className="badge qa-source-button" type="button" onClick={() => onOpenDocument?.({ reference: item.sourceId, title: item.question, highlights: [{ sourceId: item.sourceId, start: item.start, end: item.end, evidenceNumber: item.evidenceNumber, label: `Evidence ${item.evidenceNumber}` }] })}>Source {item.sourceId}</button>
+              <button className="badge qa-source-button" type="button" onClick={() => onOpenDocument?.({ reference: item.sourceId, title: item.question, highlights: [{ sourceId: item.sourceId, start: item.start, end: item.end, expectedText: item.text, textHash: item.textHash, evidenceNumber: item.evidenceNumber, label: `Evidence ${item.evidenceNumber}` }] })}>Source {item.sourceId}</button>
               <span className="badge">{searchMode === 'search' ? 'Passage search' : 'Passage meaning'} {Number(item.semanticSimilarity).toFixed(3)}</span>
               <span className="badge">Record relevance {Number(item.recordRelevance).toFixed(3)}</span>
             </div>
@@ -1341,6 +1322,8 @@ function SearchScreen({ runtime, settings, setSettings, onNavigate, location, mo
                                   sourceId: String(match.sourceId),
                                   start: match.passageOffset.start,
                                   end: match.passageOffset.end,
+                                  expectedText: match.passageOffset.text,
+                                  textHash: match.passageOffset.textHash,
                                   label: 'Matching snippet passage',
                                 }] : [],
                               })
@@ -1432,7 +1415,8 @@ function CorpusScreen({ runtime, settings, onNavigate, location, reference }) {
       const highlightStart = document.highlightStart == null ? null : Number(document.highlightStart);
       const highlightEnd = document.highlightEnd == null ? null : Number(document.highlightEnd);
       const highlights = Number.isInteger(highlightStart) && Number.isInteger(highlightEnd) && highlightEnd > highlightStart
-        ? [{ sourceId: document.previewSourceId || document.firstSourceId, start: highlightStart, end: highlightEnd, label: 'Browse search match' }]
+        ? [{ sourceId: document.previewSourceId || document.firstSourceId, start: highlightStart, end: highlightEnd,
+          expectedText: document.highlightText, textHash: document.highlightHash, label: 'Browse search match' }]
         : [];
       const request = { reference: document.sourceGroup, title: document.title, highlights };
       const href = sourceReaderUrl(runtime, browsePath, browseParams, request);

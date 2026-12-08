@@ -14,7 +14,8 @@ const {
 } = require('./deepSummaryManager');
 const { reconstructDocument, mapDocumentHighlights } = require('./documentService');
 const { createDistanceSearchService } = require('./distanceSearchService');
-const { LRUCache, rankDistanceReferences } = require('./distanceSearch');
+const { LRUCache } = require('./distanceSearch');
+const { mixWebsiteResults, mixDistanceWebsiteResults, mixSemanticWebsiteResults } = require('./websiteResultMixing');
 const { DISCOURSE_ARCHIVE, matchesSourceType } = require('./sourceScope');
 const sourceTypes = require('./sourceTypes.json');
 const { isLoopbackHost } = require('../../src/localAuth');
@@ -43,42 +44,7 @@ const { z } = requireToolDep('zod');
 const SEARCH_THRESHOLD = 0.08;
 const SEMANTIC_MODEL_KEEP_ALIVE = '30m';
 const SEMANTIC_RESULT_TTL_MS = 60000;
-
-function mixWebsiteResults(teachings, references, limit) {
-  const uniqueTeachings = [...new Map(teachings.map((item) => [item.sourceId, item])).values()];
-  const direct = references.filter((item) => item.exactTitle);
-  const browse = references.filter((item) => !item.exactTitle);
-  const combined = [...direct];
-  for (let index = 0; index < uniqueTeachings.length && combined.length < limit; index++) {
-    if (index % 3 === 2 && browse.length) combined.push(browse.shift());
-    combined.push(uniqueTeachings[index]);
-  }
-  return [...combined, ...browse].slice(0, limit);
-}
-
-function mixDistanceWebsiteResults(teachings, references, query, limit) {
-  const teachingIds = new Set(teachings.map(item => item.sourceId));
-  const qualifying = rankDistanceReferences(references.filter(item => !teachingIds.has(item.sourceId)), query);
-  const seen = new Set();
-  return [...qualifying.filter(item => item.exactTitle), ...teachings,
-    ...qualifying.filter(item => !item.exactTitle)].filter(item => {
-    if (seen.has(item.sourceId)) return false;
-    seen.add(item.sourceId);
-    return true;
-  }).slice(0, limit);
-}
-
-function mixSemanticWebsiteResults(teachings, references, hasAnswer, limit) {
-  const ordered = hasAnswer ? [...teachings, ...references] : [
-    ...references.filter(item => item.exactTitle), ...teachings, ...references.filter(item => !item.exactTitle),
-  ];
-  const unique = new Map();
-  for (const item of ordered) {
-    if (!unique.has(item.sourceId)) unique.set(item.sourceId, item);
-    if (unique.size >= limit) break;
-  }
-  return [...unique.values()];
-}
+const { sha256 } = require('./corpusStructure');
 
 const ConnectionSchema = z.object({
   connectionString: z.string().optional().default(''),
@@ -401,20 +367,23 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
       if (status?.recentRuns?.length) {
         for (const run of status.recentRuns) {
           if (['running', 'queued'].includes(run.status) && !syncManager.get(run.id)) {
-            run.status = 'cancelled';
-            run.error = run.error || 'Interrupted by server restart';
             try {
-              const pool = db.createPool(data.indexConnection);
-              const client = await pool.connect();
-              try {
-                await client.query(
-                  "UPDATE semantic_qa.sync_runs SET status = 'cancelled', error = COALESCE(error, 'Interrupted by server restart'), finished_at = COALESCE(finished_at, now()) WHERE id = $1 AND status IN ('running', 'queued')",
-                  [run.id]
-                );
-                await db.dropSyncStage(client, db.stageNames(run.id));
-              } finally {
-                client.release();
-              }
+              await db.withPool(data.indexConnection, async (pool) => {
+                const client = await pool.connect();
+                try {
+                  if (!await db.tryIndexWriteLock(client)) return;
+                  const updated = await client.query(
+                    "UPDATE semantic_qa.sync_runs SET status = 'cancelled', error = COALESCE(error, 'Interrupted by server restart'), finished_at = COALESCE(finished_at, now()) WHERE id = $1 AND status IN ('running', 'queued')",
+                    [run.id]
+                  );
+                  if (!updated.rowCount) return;
+                  run.status = 'cancelled';
+                  run.error ||= 'Interrupted by server restart';
+                  if (run.mode !== 'rebuild') await db.dropSyncStage(client, db.stageNames(run.id));
+                } finally {
+                  client.release();
+                }
+              });
             } catch { /* ignore cleanup error */ }
           }
         }
@@ -447,6 +416,8 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
         sourceId: z.string().trim().min(1).max(500),
         start: z.coerce.number().int().min(0),
         end: z.coerce.number().int().positive(),
+        textHash: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
+        expectedText: z.string().max(100000).optional(),
         label: z.string().max(200).optional(),
         evidenceNumber: z.coerce.number().int().positive().optional(),
       })).max(100).optional().default([]),
@@ -456,7 +427,9 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
       const records = await db.getDocumentRecords(data.indexConnection, data.reference);
       if (!records.length) return res.status(404).json({ ok: false, error: 'Source document not found' });
       const document = reconstructDocument(records);
-      res.json({ ok: true, document: { ...document, highlights: mapDocumentHighlights(document, data.highlights) } });
+      const highlights = mapDocumentHighlights(document, data.highlights);
+      res.json({ ok: true, document: { ...document, highlights,
+        unverifiedHighlights: (data.highlights?.length || 0) - highlights.length } });
     } catch (error) { routeError(res, error); }
   });
 
@@ -500,38 +473,37 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
       const indexConnection = req.body?.indexConnection;
       if (indexConnection) {
         try {
-          const pool = db.createPool(indexConnection);
-          const client = await pool.connect();
-          try {
-            const check = await client.query(
-              'SELECT id, mode, status, processed, changed, total, started_at FROM semantic_qa.sync_runs WHERE id = $1',
-              [req.params.jobId]
-            );
-            if (check.rows.length) {
-              await client.query(`
+          await db.withPool(indexConnection, async (pool) => {
+            const client = await pool.connect();
+            try {
+              if (!await db.tryIndexWriteLock(client)) throw Object.assign(new Error('This job is running in another process.'), { code: 'SYNC_ACTIVE' });
+              const { rows: [run] } = await client.query(`
                 UPDATE semantic_qa.sync_runs
                 SET status = 'cancelled', error = 'Synchronization cancelled by user', finished_at = now()
-                WHERE id = $1
+                WHERE id = $1 AND status IN ('queued', 'running')
+                RETURNING id, mode, processed, changed, total, started_at, finished_at
               `, [req.params.jobId]);
-              await db.dropSyncStage(client, db.stageNames(req.params.jobId));
-              const r = check.rows[0];
+              if (!run) return;
+              if (run.mode !== 'rebuild') await db.dropSyncStage(client, db.stageNames(req.params.jobId));
               job = {
-                id: r.id,
-                mode: r.mode,
+                id: run.id,
+                mode: run.mode,
                 status: 'cancelled',
-                processed: Number(r.processed),
-                changed: Number(r.changed),
-                total: Number(r.total),
+                processed: Number(run.processed),
+                changed: Number(run.changed),
+                total: Number(run.total),
                 error: 'Synchronization cancelled by user',
                 logs: [`[${new Date().toISOString()}] Synchronization cancelled by user`],
-                createdAt: r.started_at,
-                finishedAt: new Date().toISOString(),
+                createdAt: run.started_at,
+                finishedAt: run.finished_at,
               };
+            } finally {
+              client.release();
             }
-          } finally {
-            client.release();
-          }
-        } catch { /* ignore fallback error */ }
+          });
+        } catch (error) {
+          if (error.code === 'SYNC_ACTIVE') return routeError(res, error);
+        }
       }
     }
     if (!job) return res.status(404).json({ ok: false, error: 'Synchronization job not found' });
@@ -629,6 +601,9 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
         const includeReferences = websiteSnapshot && !res.locals.previousIndex;
         const search = async (pool) => {
           const corpus = res.locals.searchIndexStatus?.corpus || (pool && await db.getCorpus?.(pool).catch(() => null));
+          if (corpus?.recordCount && corpus.retrievalSchemaVersion !== RETRIEVAL_SCHEMA_VERSION) {
+            throw Object.assign(new Error('The search index is outdated. Run a full rebuild to update speaker attribution.'), { code: 'REBUILD_REQUIRED' });
+          }
           const version = corpus?.updatedAt && JSON.stringify([corpus.updatedAt, corpus.lastSyncedAt, corpus.recordCount]);
           let entry = pool && distanceResults.get(pool);
           if (pool && version && entry?.version !== version) {
@@ -646,7 +621,10 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
           const scopedMatches = (result?.matches || []).filter(inSourceScope);
           const matches = includeReferences
             ? mixDistanceWebsiteResults(scopedMatches, references, data.question, targetLimit) : scopedMatches;
-          const payload = { rankingProfile: result?.rankingProfile, rankingFallback: result?.rankingFallback, matches };
+          const payload = { rankingProfile: result?.rankingProfile, rankingFallback: result?.rankingFallback,
+            matches: matches.map(match => match.passageOffset ? { ...match, passageOffset: {
+              ...match.passageOffset, textHash: sha256(match.passageOffset.text),
+            } } : match) };
           if (version && matches.length && !result?.rankingFallback && !result?.timings?.fullTextPassageTimedOut) {
             entry.results.set(key, { payload, expiresAt: Date.now() + 60000 });
           }
@@ -809,7 +787,12 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
         data.question,
       );
       const rankedMatches = rankedResponse.matches;
-      const stripRankingSignals = ({ rankingSignals: _rankingSignals, ...match }) => match;
+      const stripRankingSignals = ({ rankingSignals: _rankingSignals, ...match }) => ({
+        ...match,
+        ...(match.matchedPassages ? { matchedPassages: match.matchedPassages.map(passage => ({
+          ...passage, textHash: sha256(passage.text),
+        })) } : {}),
+      });
       // Navigational lookups and sparse answer sets can still use the reference
       // index. A full page of ranked answers has no reference slots to fill.
       const hasAnswer = needsSemanticVector && rankedResponse.strongMatch;
@@ -978,7 +961,10 @@ function registerSemanticQaRoutes(app, { basePath = '/api/tools/semantic-qa', de
         semanticResults.set(cacheKey, { body, expiresAt: Date.now() + SEMANTIC_RESULT_TTL_MS });
       }
       return res.type('json').send(body);
-    } catch (error) { routeError(res, error); }
+    } catch (error) {
+      if (error.code === 'REBUILD_REQUIRED') return res.status(409).json({ ok: false, requiresRebuild: true, error: error.message });
+      routeError(res, error);
+    }
   });
 
   app.use(basePath, router);
