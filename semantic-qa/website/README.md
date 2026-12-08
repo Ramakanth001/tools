@@ -1,0 +1,40 @@
+# USP website search
+
+USP-Next serves Advanced Distance Search and Semantic Search through its existing
+`/api/search` route. The API calls this private service. Distance uses the
+Semantic QA lexical engine. Semantic uses the same passage retrieval, reranking,
+and embedding model as Semantic QA.
+
+The website's PostgreSQL database contains all three schemas. `public` owns the
+application content. `semantic_source.corpus_documents` contains the searchable
+public projection. `semantic_qa` holds the generated records, answer units,
+passages, discovery vectors, and search indexes. The service's writer role has
+read access to the relevant application tables. The reader role reads the index
+and the public eligibility view.
+
+## Admin operations
+
+Open **Admin → Database Operations → Search → Website search index**. Use **Sync changes**
+after publishing or editing content. It compares content hashes, removes
+ineligible entries, and reuses existing vectors for unchanged inputs. Use
+**Verify hashes** to recompute both links in the chain, compare document counts
+and SHA-256 digests, and check index relationships. Use **Full rebuild** for a
+new model or retrieval schema. The rebuild stages its work before replacing the
+active index. Search results also check the current website row and revision,
+so an unpublished or edited result stops appearing before the next sync.
+
+## Deployment
+
+1. Provision `usp_search_writer` and `usp_search_reader` as dedicated login
+   roles. Run `setup.sql` against the application database as its administrator.
+2. Build from the tools repository root using
+   `docker build -f semantic-qa/website/Dockerfile -t usp-search-runtime .`.
+   Set `USP_SEARCH_WRITER_URL`, `USP_SEARCH_READER_URL`, and a shared random
+   `USP_SEARCH_TOKEN` in the private service environment. The service listens on
+   port 8790. Ollama must serve `bge-m3` on localhost port 11434 inside the
+   same network namespace. Keep both ports off the public host interfaces.
+3. Configure the website runtime with `USP_SEARCH_URL` and the same token.
+   Run and verify a full rebuild before setting `USP_SEARCH_ENABLED=true`.
+4. To revert central search while retaining the index, set
+   `USP_SEARCH_ENABLED=false` and redeploy the website. The admin service stays
+   available for repair and verification.

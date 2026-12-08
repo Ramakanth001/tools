@@ -86,7 +86,7 @@ function group(rows, key) {
   return groups;
 }
 
-function deduplicate(documents) {
+function deduplicate(documents, { mergeDiscovery = true } = {}) {
   const order = (type) => authority.includes(type) ? authority.indexOf(type) : authority.length;
   const sorted = [...documents].sort((a, b) =>
     Number(b.published_on_website === true) - Number(a.published_on_website === true) ||
@@ -107,7 +107,7 @@ function deduplicate(documents) {
     const match = questionKey ? byQuestionAndAnswer.get(questionKey) : byContent.get(contentKey);
     if (match) {
       match.legacy_aliases.push(item.document_id, ...item.legacy_aliases);
-      match.question_context = combine(match.question_context, item.title, item.question_context);
+      if (mergeDiscovery) match.question_context = combine(match.question_context, item.title, item.question_context);
       continue;
     }
     const canonical = { ...item, legacy_aliases: [...item.legacy_aliases] };
@@ -126,7 +126,7 @@ function deduplicate(documents) {
   return { documents: result, duplicateRecords: documents.length - result.length };
 }
 
-function projectWebsite(rows) {
+function projectWebsite(rows, options) {
   const documents = [];
   const add = (type, table, row, details = {}) => {
     const parent = details.parent || row;
@@ -252,7 +252,7 @@ function projectWebsite(rows) {
   for (const thread of rows.forum_threads.filter(eligible)) {
     add('community', 'forum_threads', thread, { body: combine(thread.content, (comments.get(thread.id) || []).map((row) => row.content)) });
   }
-  const result = deduplicate(documents);
+  const result = deduplicate(documents, options);
   return { ...result, duplicateRecords: result.duplicateRecords + linkedQuotes.size };
 }
 
