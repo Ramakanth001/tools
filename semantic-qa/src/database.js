@@ -3,6 +3,7 @@ const { createDistancePoolLease } = require('./distancePools');
 const { useLocalDistanceCorpusStorage } = require('./distanceCorpusCache');
 const { ensureEnglishBodyIndex } = require('./distanceEnglishBody');
 const { sourceTypePredicate, passageSourceTypePredicate } = require('./sourceScope');
+const { sha256 } = require('./corpusStructure');
 const {
   quoteIdentifier,
   assertIdentifier,
@@ -569,10 +570,16 @@ async function getCorpus(client) {
   return { ...result.rows[0], recordCount: Number(result.rows[0].recordCount) };
 }
 
+async function tryIndexWriteLock(client) {
+  const { rows: [row] } = await client.query('SELECT pg_try_advisory_lock(495150, 1) AS acquired');
+  return row.acquired;
+}
+
 async function initializeIndex(connection, { model, modelDigest = null, dimension, ollamaBaseUrl }) {
   return withPool(connection, async (pool) => {
     const client = await pool.connect();
     try {
+      if (!await tryIndexWriteLock(client)) throw Object.assign(new Error('An index write is already running.'), { code: 'SYNC_ACTIVE' });
       await ensureCoreSchema(client);
       const existingCorpus = await getCorpus(client);
       const exists = await recordsTableExists(client);
@@ -1073,6 +1080,13 @@ async function commitRebuild(client, {
 }) {
   await client.query('BEGIN');
   try {
+    const { rows: [counts] } = await client.query(`
+      SELECT (SELECT count(*) FROM semantic_qa.${quoteIdentifier(names.stage)}) AS staged,
+             (SELECT count(*) FROM semantic_qa.${quoteIdentifier(names.seen)}) AS seen
+    `);
+    if (Number(counts.staged) !== total || Number(counts.seen) !== total) {
+      throw new Error('The staged index does not contain every source record.');
+    }
     const previous = await client.query("SELECT retrieval_schema_version FROM semantic_qa.corpus WHERE id = 'default'");
     const preserveV4 = previous.rows[0]?.retrieval_schema_version === 'passage-v4';
     await preserveLegacyAliases(client, names, { includeV4Records: preserveV4 });
@@ -2201,6 +2215,8 @@ async function listDocuments(connection, { query = '', page = 1, pageSize = 50, 
                   THEN p.start_offset + position(lower(q.text) in lower(p.passage_text)) - 1 END AS "highlightStart",
              CASE WHEN position(lower(q.text) in lower(p.passage_text)) > 0
                   THEN p.start_offset + position(lower(q.text) in lower(p.passage_text)) - 1 + length(q.text) END AS "highlightEnd",
+             CASE WHEN position(lower(q.text) in lower(p.passage_text)) > 0
+                  THEN substring(p.passage_text FROM position(lower(q.text) in lower(p.passage_text)) FOR length(q.text)) END AS "highlightText",
              count(*) OVER ()::integer AS total
       FROM documents d
       JOIN ranked_matches rm ON rm.document_group = d.document_group AND rm.match_rank = 1
@@ -2216,7 +2232,9 @@ async function listDocuments(connection, { query = '', page = 1, pageSize = 50, 
       page: boundedPage,
       pageSize: boundedSize,
       total: Number(result.rows[0]?.total || 0),
-      documents: result.rows.map(({ total: _total, ...row }) => row),
+      documents: result.rows.map(({ total: _total, ...row }) => ({
+        ...row, ...(row.highlightText ? { highlightHash: sha256(row.highlightText) } : {}),
+      })),
     };
   });
 }
@@ -2299,6 +2317,7 @@ module.exports = {
   getLatestIndexRun,
   getIndexRun,
   getCorpus,
+  tryIndexWriteLock,
   createSyncStage,
   dropSyncStage,
   insertSeen,

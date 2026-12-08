@@ -257,6 +257,7 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
     let indexPool;
     let indexClient;
     let stageNames;
+    let runRecorded = false;
     try {
       log(job, `Testing Ollama model ${config.model}...`);
       const modelInfo = await probe({ baseUrl: config.ollamaBaseUrl, model: config.model });
@@ -267,6 +268,9 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
 
       indexPool = db.createPool(config.indexConnection);
       indexClient = await indexPool.connect();
+      if (!await db.tryIndexWriteLock(indexClient)) {
+        throw new Error('An index write is already running on this database.');
+      }
       await db.ensureCoreSchema(indexClient);
       const corpus = await db.getCorpus(indexClient);
       if (!corpus) throw new Error('Index is not initialized. Initialize it from the Index screen first.');
@@ -285,15 +289,9 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
       }
 
       await db.createSyncRun(indexClient, job);
+      runRecorded = true;
       const stageJobId = job.mode === 'rebuild' ? 'rebuild' : job.id;
-      stageNames = await db.createSyncStage(indexClient, stageJobId, dimension, { resume: Boolean(config.resume ?? true) });
-      const initialCounts = await db.getStageCounts?.(indexClient, stageNames);
-      if (initialCounts?.records > 0 && job.mode === 'rebuild') {
-        job.changed = initialCounts.records;
-        job.passages = initialCounts.passages;
-        job.discoveryPassages = initialCounts.discoveryPassages;
-        log(job, `Resuming rebuild from existing staging data: ${initialCounts.records} records, ${initialCounts.passages} answer passages, ${initialCounts.discoveryPassages} discovery passages already staged.`);
-      }
+      stageNames = await db.createSyncStage(indexClient, stageJobId, dimension);
       sourceSnapshot = await db.openSourceSnapshot(config.sourceConnection, config.mapping);
       const normalizedMapping = sourceSnapshot.mapping;
       job.total = sourceSnapshot.total;
@@ -309,10 +307,11 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
         const records = await sourceSnapshot.readBatch(offset, fetchSize);
         await db.insertSeen(indexClient, stageNames.seen, records.map((record) => record.sourceId));
         const hashed = records.map((record) => ({ ...record, contentHash: contentHash(record) }));
-        const existing = job.mode === 'rebuild'
-          ? await db.getExistingHashes(indexClient, hashed.map((record) => record.sourceId), stageNames.stage)
-          : await db.getExistingHashes(indexClient, hashed.map((record) => record.sourceId));
-        const changed = hashed.filter((record) => existing.get(record.sourceId) !== record.contentHash);
+        let changed = hashed;
+        if (job.mode === 'incremental') {
+          const existing = await db.getExistingHashes(indexClient, hashed.map((record) => record.sourceId));
+          changed = hashed.filter((record) => existing.get(record.sourceId) !== record.contentHash);
+        }
 
         if (changed.length === 0) {
           job.processed += records.length;
@@ -364,7 +363,10 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
         ollamaBaseUrl: config.ollamaBaseUrl,
         total: job.total,
       };
-      if (job.mode === 'rebuild') await db.commitRebuild(indexClient, commitPayload);
+      if (job.mode === 'rebuild') {
+        if (job.changed !== job.total) throw new Error('Rebuild did not stage every source record.');
+        await db.commitRebuild(indexClient, commitPayload);
+      }
       else await db.commitIncremental(indexClient, commitPayload);
       stageNames = null;
       try { clearIdfCache(); } catch { /* ignore */ }
@@ -388,7 +390,7 @@ function createSyncManager({ db = database, embed = embedTexts, probe = testOlla
       if (indexClient && stageNames && job.mode === 'incremental') {
         await db.dropSyncStage(indexClient, stageNames).catch(() => undefined);
       }
-      if (indexClient) await db.updateSyncRun(indexClient, job).catch(() => undefined);
+      if (runRecorded) await db.updateSyncRun(indexClient, job).catch(() => undefined);
     } finally {
       if (indexClient) indexClient.release();
       if (indexPool) await indexPool.end().catch(() => undefined);

@@ -1,10 +1,22 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { buildTextPhraseQueries, commitIncremental, connectionToPoolConfig, insertStageDiscoveryPassages, preserveLegacyAliases, searchAllPassages, searchPassages, searchRecords, searchTextRecords } = require('../src/database');
+const { buildTextPhraseQueries, commitIncremental, commitRebuild, connectionToPoolConfig, insertStageDiscoveryPassages, preserveLegacyAliases, searchAllPassages, searchPassages, searchRecords, searchTextRecords } = require('../src/database');
 
 function compactSql(sql) {
   return String(sql).replace(/\s+/g, ' ').trim();
 }
+
+test('rebuild promotion rolls back before replacing the active tables if staging is incomplete', async () => {
+  const statements = [];
+  const client = { async query(sql) {
+    statements.push(compactSql(sql));
+    return { rows: [{ staged: '0', seen: '5' }] };
+  } };
+  await assert.rejects(commitRebuild(client, { names: { stage: 'records_stage', seen: 'records_seen' }, total: 5 }), /staged index/u);
+  assert.equal(statements[0], 'BEGIN');
+  assert.equal(statements.at(-1), 'ROLLBACK');
+  assert.equal(statements.length, 3);
+});
 
 test('prefer SSL does not force TLS for loopback PostgreSQL', () => {
   assert.equal(connectionToPoolConfig({ host: '127.0.0.1', user: 'postgres', database: 'postgres', sslMode: 'prefer' }).ssl, false);
@@ -291,7 +303,7 @@ test('discovery retains the exact paired unit when non-paired hits nominate the 
     }
     return { rows: sql.includes('dense_raw AS MATERIALIZED') ? [{ sourceId: 'q', passageIndex: 0, answerUnitId: 'paired' }] : [] };
   } };
-  const result = await searchPassages(client, { retrievalSchemaVersion: 'answer-unit-v7' }, [1, 0], 'devotion', 5);
+  const result = await searchPassages(client, { retrievalSchemaVersion: 'answer-unit-v8' }, [1, 0], 'devotion', 5);
   assert.equal(result.rows.length, 1);
   assert.equal(result.rows[0].discoveryExact, true);
   assert.equal(result.rows[0].discoveryAnswerUnitId, 'paired');
@@ -320,7 +332,7 @@ test('parallel discovery imports the answer search snapshot before reading candi
     }
     return { rows: [] };
   } };
-  const result = await searchPassages(answer, { retrievalSchemaVersion: 'answer-unit-v7' },
+  const result = await searchPassages(answer, { retrievalSchemaVersion: 'answer-unit-v8' },
     [1, 0], 'devotion', 5, 'devotion', 'all', satellite);
   assert.deepEqual(satelliteCalls.slice(0, 2), [
     'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY', "SET TRANSACTION SNAPSHOT '00000004-0000001B-1'",
@@ -345,7 +357,7 @@ test('failed parallel snapshot import falls back to discovery on the answer conn
     if (sql === 'ROLLBACK') calls.push('parallel rollback');
     return { rows: [] };
   } };
-  await searchPassages(answer, { retrievalSchemaVersion: 'answer-unit-v7' }, [1, 0], 'devotion', 5, 'devotion', 'all', satellite);
+  await searchPassages(answer, { retrievalSchemaVersion: 'answer-unit-v8' }, [1, 0], 'devotion', 5, 'devotion', 'all', satellite);
   assert.deepEqual(calls, ['answer', 'parallel rollback', 'discovery', 'commit']);
 });
 
