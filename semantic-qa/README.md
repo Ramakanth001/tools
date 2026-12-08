@@ -42,7 +42,7 @@ Verbatim Selection returns exact accepted source spans. Deep Search can discard 
 
 ### Retrieval contract upgrade
 
-The current retrieval contract is `answer-unit-v7`. Passage boundaries, Unicode tokenization, and typed discovery pairing changed, so existing v5/v6 indexes require a **full rebuild** from their original source. Incremental sync refuses these older contracts. Use the configured source and index connections in the UI's full rebuild action; the previous index stays active until staging is promoted atomically. GPT can continue reading the older contracts during this upgrade.
+The current retrieval contract is `answer-unit-v8`. Q&A with explicit speaker markers uses the role parser, and only a verified question-to-reply pairing can certify an exact answer. Both search engines require a **full rebuild** from the original source when upgrading a populated older index. Start the rebuild with the configured source and index connections. PostgreSQL checks the staging counts before replacing the live tables in one transaction.
 
 Titles and general context remain discovery signals. Only an exact `paired_question` discovery attached to the retrieved passage's answer unit can receive exact-answer priority. Deep Search reports the distinct answer passages collected by its bounded candidate queries, including discovery, separately from the candidates retained for ranking. This count is not the number of internal HNSW nodes visited and does not imply that every passage was read or verified by a model.
 
@@ -55,6 +55,8 @@ The historical Standard Search run recorded 10 of 10 positive queries at rank on
 - [Historical Standard Search results](./benchmark/STANDARD_SEARCH_SEALED_VERDICT.md)
 - [Review audit ledger](./benchmark/HELD_OUT_REVIEW_AUDIT_LEDGER.md)
 - [Deep Search quality report](./benchmark/DEEP_SEARCH_QUALITY_RUN_REPORT.md)
+
+Run `node semantic-qa/benchmark/evaluatePassageSearch.js` against the restored website index for a separate passage-level smoke test. It checks labelled English, Malayalam, and Telugu passages, verifies reader highlights, and records latency and results for three negative controls. Set `SEMANTIC_QA_PASSAGE_API` if the API is served at a different base URL.
 
 ### Public search deployment
 
