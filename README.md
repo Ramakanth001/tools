@@ -30,6 +30,23 @@ The tools are useful, but they are local operational tools rather than hardened 
 
 The implementation gaps found while writing this guide are tracked separately in [IMPLEMENTATION_GAPS.md](./IMPLEMENTATION_GAPS.md).
 
+## Local URLs
+
+The shared workspace mounts each tool at `/tools/<tool>`. A standalone server uses the same paths inside its tool with the `/tools/<tool>` prefix omitted.
+
+| View | Path on the shared workspace |
+| --- | --- |
+| Distance search | `/tools/semantic-qa/search/distance?q=Gayatri+mantra&type=qa` |
+| Semantic search | `/tools/semantic-qa/search/semantic` |
+| Browse a content type and page | `/tools/semantic-qa/browse?type=series&page=2` |
+| Open a source | `/tools/semantic-qa/browse/sources/<source-id>` or `/tools/semantic-qa/search/semantic/sources/<source-id>` |
+| Monitor or inspect an index run | `/tools/semantic-qa/index/runs/<run-id>` |
+| Backup history, a job, and its logs | `/tools/pg-backup/history`, `/tools/pg-backup/run/jobs/<job-id>`, and `/tools/pg-backup/logs?jobId=<job-id>` |
+| A saved migration or run | `/tools/mysql-pg-migrate/mapping?project=<project-id>` and `/tools/mysql-pg-migrate/history?run=<run-id>` |
+| Chat, transcription job, and synthesis job | `/tools/gpt/chat/<conversation-id>`, `/tools/transcriber/jobs/<job-id>`, and `/tools/self-voice-clone/synthesis/jobs/<job-id>` |
+
+Paths identify screens and saved resources. Query parameters store submitted search text, filters, and pagination. Local drafts and credentials stay out of navigation URLs. Reloading a run opens its status. Starting, stopping, or deleting a job still requires the corresponding in-app control. Existing Semantic QA bookmarks such as `/?tab=discourses` resolve to `/browse`.
+
 ## Repository Layout
 
 ```text
