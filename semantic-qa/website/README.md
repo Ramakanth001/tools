@@ -12,6 +12,11 @@ passages, discovery vectors, and search indexes. The service's writer role has
 read access to the relevant application tables. The reader role reads the index
 and the public eligibility view.
 
+Advanced Distance Search combines passage ranking with whole-document phrase evidence
+across the title, question context, and answer. Exact title matches can lead, while
+the strongest passage keeps precedence for other searches. The document channel uses
+the existing PostgreSQL index and the same publication checks.
+
 ## Admin operations
 
 Open **Admin → Database Operations → Search → Website search index**. Use **Sync changes**

@@ -7,6 +7,7 @@ const { buildLexicalQuery, buildQueryEmbeddingText, rerankPassageMatches, buildS
 const { createDistanceSearchService } = require('../src/distanceSearchService');
 const { WEBSITE_DISCOURSES, matchesSourceType } = require('../src/sourceScope');
 const { mixDistanceWebsiteResults, mixSemanticWebsiteResults } = require('../src/websiteResultMixing');
+const { mergeWebsiteDocumentResults, searchWebsiteDocuments } = require('./documentSearch');
 const { createSyncManager, sanitizeError } = require('../src/syncManager');
 const { catalog, compare, hashes, mapping, readProjection, storeProjection } = require('./projection');
 
@@ -138,16 +139,25 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
   }
   const scope = type === 'discourse' ? WEBSITE_DISCOURSES : type;
   const limit = 100;
+  const allowedLanguages = new Set(languages.map(language => language.toLowerCase()));
   let vector = null;
   let response;
   let candidates;
+  let documents = [];
   if (mode === 'distance') {
-    const [retrieval, references] = await Promise.all([
+    const [retrieval, references, lexicalDocuments] = await Promise.all([
       db.withDistancePool(reader, pool => distance.searchDistanceCorpus(pool, { query: question, limit, sourceType: scope }), { keepWarm: true }),
       db.searchReferenceIndex(reader, question, null, limit, scope),
+      sort === 'relevance' ? db.withDistancePool(reader, pool => searchWebsiteDocuments(pool, {
+        question, sourceType: scope, languages: [...allowedLanguages],
+      }), { keepWarm: true }).catch(error => {
+        console.warn('Website document search unavailable', sanitizeError(error));
+        return [];
+      }) : [],
     ]);
     response = retrieval;
     candidates = mixDistanceWebsiteResults(response.matches.filter(item => matchesSourceType(scope, item)), references, question, limit);
+    documents = lexicalDocuments;
   } else {
     const corpus = status.corpus;
     const identity = await ollama.getModelIdentity({ baseUrl: ollamaBaseUrl, model });
@@ -162,30 +172,36 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
       ? await db.searchReferenceIndex(reader, question, vector, limit, scope) : [];
     candidates = mixSemanticWebsiteResults(response.matches, references, response.strongMatch, limit);
   }
-  if (!candidates.length) return { ready: true, results: [], strongMatch: false, rankingProfile: response.rankingProfile };
+  const ids = [...new Set([...candidates, ...documents].map(item => item.sourceId))];
+  if (!ids.length) return { ready: true, results: [], strongMatch: false, rankingProfile: response.rankingProfile };
   const { rows: valid } = await db.withDistancePool(reader, pool => pool.query(`
     SELECT r.source_id, r.question, r.answer, r.metadata, l.href FROM semantic_qa.records r
     JOIN semantic_source.usp_live_documents l ON l.source_table=r.metadata->>'source_table'
       AND l.origin=r.metadata->>'original_record_id' AND l.source_revision=r.metadata->>'source_revision'
     WHERE r.source_id=ANY($1::text[])
-  `, [candidates.map(item => item.sourceId)]), { keepWarm: true });
-  const sources = new Map(valid.map(row => [row.source_id, row]));
-  const allowedLanguages = new Set(languages.map(language => language.toLowerCase()));
-  const results = candidates.flatMap(item => {
-    const source = sources.get(item.sourceId);
-    if (!source) return [];
+  `, [ids]), { keepWarm: true });
+  const sources = new Map();
+  for (const source of valid) {
     const metadata = source.metadata;
     const displayType = metadata.source_type === 'blog' ? 'discourse' : metadata.source_type;
-    if (type !== 'all' && type !== displayType) return [];
-    if (allowedLanguages.size && !allowedLanguages.has(metadata.language.toLowerCase())) return [];
+    if (type !== 'all' && type !== displayType) continue;
+    if (allowedLanguages.size && !allowedLanguages.has(String(metadata.language || '').toLowerCase())) continue;
     const date = metadata.record_date?.slice(0, 10);
-    if ((dateFrom && (!date || date < dateFrom)) || (dateTo && (!date || date > dateTo))) return [];
+    if ((dateFrom && (!date || date < dateFrom)) || (dateTo && (!date || date > dateTo))) continue;
+    sources.set(source.source_id, { source, displayType, date });
+  }
+
+  const eligible = item => sources.has(item.sourceId);
+  const ranked = mergeWebsiteDocumentResults(candidates.filter(eligible), documents.filter(eligible), limit);
+  const results = ranked.map(item => {
+    const { source, displayType, date } = sources.get(item.sourceId);
+    const metadata = source.metadata;
     const passage = item.passageOffset || item.matchedPassages?.[0];
     const excerpt = passage && source.answer.slice(passage.start, passage.end) === passage.text
-      ? passage.text : (item.referenceOnly ? source.answer.slice(0, 450) : null);
-    return [{ id: metadata.original_record_id, parentId: metadata.parent_id, sourceId: item.sourceId,
+      ? passage.text : (item.referenceOnly || item.documentLexical ? source.answer.slice(0, 450) : null);
+    return { id: metadata.original_record_id, parentId: metadata.parent_id, sourceId: item.sourceId,
       title: source.question, href: source.href, slug: source.href.split('/').at(-1), type: displayType, excerpt,
-      match_location: excerpt ? 'content' : 'title', date, rank: item.score || item.relevanceScore || 0 }];
+      match_location: excerpt ? 'content' : 'title', date, rank: item.score || item.relevanceScore || 0 };
   });
   if (sort !== 'relevance') results.sort((a, b) => ((a.date || '').localeCompare(b.date || '')) * (sort === 'newest' ? -1 : 1));
   return { ready: true, results: results.slice(0, limit), rankingProfile: response.rankingProfile,
