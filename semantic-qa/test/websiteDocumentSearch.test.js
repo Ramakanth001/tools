@@ -28,6 +28,19 @@ test('document candidates are scoped by publication, content type and language',
   ]);
 });
 
+test('single native-script terms can match original text within the selected language', async () => {
+  const pool = { async query(statement) {
+    assert.deepEqual(statement.values, ['దత్తస్వామి', ['tel']]);
+    assert.match(statement.text, /strpos\(lower\(normalize\(r\.answer/u);
+    assert.match(statement.text, /published_on_website/u);
+    return { rows: [{ sourceId: 'qa:telugu', exactTitle: false }] };
+  } };
+  assert.deepEqual(await searchWebsiteDocuments(pool, { question: 'దత్తస్వామి', sourceType: 'qa', languages: ['tel'] }), [
+    { sourceId: 'qa:telugu', exactTitle: false, documentLexical: true, nativeLiteral: 'దత్తస్వామి' },
+  ]);
+  assert.equal(documentQuery('Gayatri'), null);
+});
+
 test('document ranking protects the best passage and keeps its full evidence for shared hits', () => {
   const incumbent = { sourceId: 'qa:first' };
   const middle = { sourceId: 'qa:middle' };

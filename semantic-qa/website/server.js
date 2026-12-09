@@ -234,8 +234,11 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
     const { source, displayType, date } = sources.get(item.sourceId);
     const metadata = source.metadata;
     const passage = item.passageOffset || item.matchedPassages?.[0];
-    const excerpt = passage && source.answer.slice(passage.start, passage.end) === passage.text
-      ? passage.text : (item.referenceOnly || item.documentLexical ? source.answer.slice(0, 450) : null);
+    const literalStart = item.nativeLiteral ? source.answer.indexOf(item.nativeLiteral) : -1;
+    let excerpt = null;
+    if (passage && source.answer.slice(passage.start, passage.end) === passage.text) excerpt = passage.text;
+    else if (literalStart >= 0) excerpt = source.answer.slice(Math.max(0, literalStart - 120), literalStart + 330);
+    else if (item.referenceOnly || item.documentLexical) excerpt = source.answer.slice(0, 450);
     return { id: metadata.original_record_id, parentId: metadata.parent_id, sourceId: item.sourceId,
       title: source.question, href: source.href, slug: source.href.split('/').at(-1), type: displayType, excerpt,
       match_location: excerpt ? 'content' : 'title', date, rank: item.score || item.relevanceScore || 0 };

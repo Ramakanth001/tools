@@ -7,6 +7,9 @@ function documentQuery(question) {
   if (requiresWebsiteLiteralLookup(question) || isWebsiteNumberedReference(question)) return null;
   const surface = question.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu) || [];
   const tokens = [...new Set(buildLexicalQuery(question).split(' OR ').filter(Boolean))].slice(0, 24);
+  if (surface.length === 1 && surface[0].length >= 3 && /\p{L}/u.test(surface[0]) && !/\p{Script=Latin}/u.test(surface[0])) {
+    return { nativeLiteral: surface[0] };
+  }
   if (tokens.length < 2) return null;
 
   const isSignificant = word => tokens.includes(foldDiacritics(word)) || tokens.includes(word);
@@ -26,6 +29,23 @@ function documentQuery(question) {
 async function searchWebsiteDocuments(pool, { question, sourceType, languages }) {
   const query = documentQuery(question);
   if (!query) return [];
+  if (query.nativeLiteral) {
+    const { rows } = await pool.query({ text: `
+      WITH matches AS (
+        SELECT r.source_id, lower(normalize(r.question, NFKC)) = $1 AS exact_title,
+          strpos(lower(normalize(r.question, NFKC)), $1) AS title_position,
+          strpos(lower(normalize(r.answer, NFKC)), $1) AS answer_position
+        FROM semantic_qa.records r
+        WHERE ${sourceTypePredicate('r', sourceType)}
+          AND (r.metadata->>'published_on_website')::boolean IS NOT FALSE
+          AND (cardinality($2::text[]) = 0 OR lower(r.metadata->>'language') = ANY($2::text[]))
+      )
+      SELECT source_id AS "sourceId", exact_title AS "exactTitle"
+      FROM matches WHERE title_position > 0 OR answer_position > 0
+      ORDER BY exact_title DESC, (title_position > 0) DESC, answer_position, source_id LIMIT 35
+    `, values: [query.nativeLiteral, languages], query_timeout: 2500 });
+    return rows.map(row => ({ ...row, documentLexical: true, nativeLiteral: query.nativeLiteral }));
+  }
 
   const { rows } = await pool.query({ text: `
     WITH terms AS MATERIALIZED (

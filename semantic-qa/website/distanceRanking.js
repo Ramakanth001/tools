@@ -82,12 +82,27 @@ function rankWebsiteDistance({ lexical, documents, semantic, vectors, strongMatc
     buckets.set(item.sourceId, row);
   });
   add(semantic, 1);
-  add(lexical, 0.55);
-  add(documents, 0.15);
-  add(vectors.answer, 0.35);
+  add(lexical, 0.3);
+  add(documents, 0.3);
+  add(vectors.answer, 0.25);
   add(vectors.question, 0.25);
 
-  const ranked = [...buckets.values()].sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score)
+  const rankedEvidence = [...buckets.values()].sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score);
+  const groundedOpening = new Set(semantic.slice(0, 10).map(item => item.sourceId));
+  const opening = [];
+  const remainder = [];
+  let supplemental = 0;
+  for (const row of rankedEvidence) {
+    const anchored = groundedOpening.has(row.item.sourceId);
+    if (opening.length >= 10 || (!row.exact && !anchored && supplemental >= 2)) {
+      remainder.push(row);
+      continue;
+    }
+    opening.push(row);
+    if (!row.exact && !anchored) supplemental++;
+  }
+
+  const ranked = [...opening, ...remainder]
     .map(({ item }) => {
       const lexicalMatch = allLexical.get(item.sourceId);
       const semanticMatch = semanticBySource.get(item.sourceId);

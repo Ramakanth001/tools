@@ -65,3 +65,13 @@ test('a weak semantic response cannot add suggestions or change the lexical resu
   assert.deepEqual(rankWebsiteDistance({ lexical, documents: [...documents, exact], semantic, vectors,
     strongMatch: false, limit: 1 }), [exact]);
 });
+
+test('strong lexical alternatives cannot displace most of the grounded opening results', () => {
+  const lexical = Array.from({ length: 12 }, (_, index) => ({ sourceId: `lexical:${index}` }));
+  const semantic = Array.from({ length: 12 }, (_, index) => ({ sourceId: `answer:${index}` }));
+  const ranked = rankWebsiteDistance({ lexical, documents: [], semantic,
+    vectors: { answer: lexical, question: lexical }, strongMatch: true, limit: 24 });
+
+  assert.equal(ranked.slice(0, 10).filter(hit => hit.sourceId.startsWith('lexical:')).length, 2);
+  assert.equal(new Set(ranked.map(hit => hit.sourceId)).size, 24);
+});
