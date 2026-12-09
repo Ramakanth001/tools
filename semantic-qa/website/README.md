@@ -43,3 +43,21 @@ so an unpublished or edited result stops appearing before the next sync.
 4. To revert central search while retaining the index, set
    `USP_SEARCH_ENABLED=false` and redeploy the website. The admin service stays
    available for repair and verification.
+
+## Comparing search quality across sites
+
+Run `node semantic-qa/benchmark/auditWebsiteSearchByAnswer.js CONTENT_DIRECTORY [RANK_DIRECTORY] [DETAIL_FILE]`
+from the tools repository root. `CONTENT_DIRECTORY` contains:
+
+- `queries.json` with a `cases` array of `{key, query, targets, shouldAbstain}` benchmark entries.
+- `legacy-target-bodies.jsonl` and `legacy-bodies.jsonl` with `{key, title, body}` rows keyed by legacy source ID. Live bodies take precedence over archived targets.
+- `usp-published-bodies.jsonl` with `{id, origin, title, body}` rows from the published website projection.
+
+`RANK_DIRECTORY` defaults to `CONTENT_DIRECTORY`. It contains the `legacy.jsonl`, `distance.jsonl`, and `semantic.jsonl` response logs with `{key, status, results}` rows. Legacy hits include `type` and `tableId`. USP hits include `sourceId` or `id`.
+
+The scorer verifies labeled answer bodies using shared sequences of six words.
+IDs resolve results to bodies. Titles are used only to count confirmed matches
+with different titles. The shared-corpus score requires a confirmed published
+USP match. Paired scores include successful responses from both advanced engines.
+Heavily edited and short answers may require manual review. Keep body exports
+and response logs out of source control.
