@@ -7,6 +7,8 @@ const { buildLexicalQuery, buildQueryEmbeddingText, rerankPassageMatches, buildS
 const { createDistanceSearchService } = require('../src/distanceSearchService');
 const { WEBSITE_DISCOURSES, matchesSourceType } = require('../src/sourceScope');
 const { mixDistanceWebsiteResults, mixSemanticWebsiteResults } = require('../src/websiteResultMixing');
+const { mergeWebsiteDocumentResults, searchWebsiteDocuments } = require('./documentSearch');
+const { canUseVectorDistance, collectWebsiteVectorDistances, parseChapterReference, rankWebsiteDistance, searchWebsiteChapterReference } = require('./distanceRanking');
 const { createSyncManager, sanitizeError } = require('../src/syncManager');
 const { catalog, compare, hashes, mapping, readProjection, storeProjection } = require('./projection');
 
@@ -64,10 +66,20 @@ async function inspect(client) {
         (SELECT count(*)::int FROM semantic_qa.answer_units u LEFT JOIN semantic_qa.records r
           ON u.source_id=r.source_id WHERE r.source_id IS NULL) AS "orphanUnits",
         (SELECT count(*)::int FROM semantic_qa.discovery_passages d LEFT JOIN semantic_qa.records r
-          ON d.source_id=r.source_id WHERE r.source_id IS NULL) AS "orphanDiscovery"
+          ON d.source_id=r.source_id WHERE r.source_id IS NULL) AS "orphanDiscovery",
+        (SELECT count(*)::int FROM semantic_qa.source_aliases a WHERE NOT EXISTS
+          (SELECT FROM semantic_qa.records r WHERE r.source_id=a.source_id)
+          OR (a.answer_unit_id IS NOT NULL AND NOT EXISTS
+            (SELECT FROM semantic_qa.answer_units u WHERE u.source_id=a.source_id AND u.answer_unit_id=a.answer_unit_id))) AS "invalidAliases",
+        (SELECT count(*)::int FROM semantic_source.corpus_documents d
+          CROSS JOIN LATERAL jsonb_array_elements_text(d.legacy_aliases) AS legacy(alias_id)
+          WHERE NOT EXISTS (SELECT FROM semantic_qa.source_aliases a
+            WHERE a.alias_id=legacy.alias_id AND a.source_id=d.document_id)) AS "unmappedSourceAliases"
     `);
-    integrity = { ...counts, invalidHashes,
-      matches: !invalidHashes && !counts.missingDiscovery && !counts.orphanPassages && !counts.orphanUnits && !counts.orphanDiscovery };
+    const invalidCitations = await db.countInvalidVerbatimPassages(client);
+    integrity = { ...counts, invalidHashes, invalidCitations,
+      matches: !invalidHashes && !invalidCitations && !counts.missingDiscovery && !counts.orphanPassages
+        && !counts.orphanUnits && !counts.orphanDiscovery && !counts.invalidAliases && !counts.unmappedSourceAliases };
   }
   return { source: compare(expected, actual), index: compare(actual, indexed), integrity };
 }
@@ -131,6 +143,23 @@ const searchRequest = z.object({
   dateFrom: z.string().date().nullish(), dateTo: z.string().date().nullish(),
   sort: z.enum(['relevance', 'newest', 'oldest']).default('relevance'),
 });
+
+async function searchSemanticEvidence(question, scope, corpus, limit, { includeDistances = false, languages = new Set() } = {}) {
+  const identity = await ollama.getModelIdentity({ baseUrl: ollamaBaseUrl, model, timeoutMs: includeDistances ? 3000 : 30000 });
+  if (!corpus.embeddingModelDigest || identity.digest !== corpus.embeddingModelDigest) throw new Error('The embedding model has changed. Rebuild the index.');
+  const [vector] = await ollama.embedTexts({ baseUrl: ollamaBaseUrl, model, keepAlive: '30m', timeoutMs: includeDistances ? 8500 : 20000, maxAttempts: 1,
+    texts: [buildQueryEmbeddingText(question, { model, formatVersion: corpus.embeddingFormatVersion })] });
+  if (vector.length !== Number(corpus.embeddingDimension)) throw new Error('Search embedding dimension mismatch');
+  const index = await db.searchPassageIndex(reader, vector, buildLexicalQuery(question, { expandSpiritual: true }), limit * 12, question, scope);
+  const scoped = index.rows.filter(item => matchesSourceType(scope, item)
+    && (!languages.size || languages.has(String(item.metadata?.language || '').toLowerCase())));
+  const response = buildSearchResponse(rerankPassageMatches(scoped, question, limit, 0.49), 0.49, question);
+  const references = !includeDistances && (!response.strongMatch || response.matches.length < limit)
+    ? await db.searchReferenceIndex(reader, question, vector, limit, scope) : [];
+  const vectors = includeDistances ? collectWebsiteVectorDistances(scoped) : null;
+  return { response, vectors, candidates: mixSemanticWebsiteResults(response.matches, references, response.strongMatch, limit) };
+}
+
 async function search({ question, mode, type, languages, sort, dateFrom, dateTo }) {
   const status = await db.getSearchIndexStatus(reader);
   if (!status.recordCount || status.corpus?.retrievalSchemaVersion !== RETRIEVAL_SCHEMA_VERSION) {
@@ -138,57 +167,84 @@ async function search({ question, mode, type, languages, sort, dateFrom, dateTo 
   }
   const scope = type === 'discourse' ? WEBSITE_DISCOURSES : type;
   const limit = 100;
-  let vector = null;
+  const allowedLanguages = new Set(languages.map(language => language.toLowerCase()));
   let response;
   let candidates;
+  let documents = [];
+  let distanceEvidence = null;
   if (mode === 'distance') {
-    const [retrieval, references] = await Promise.all([
+    const chapter = ['all', 'series'].includes(type) && sort === 'relevance' ? parseChapterReference(question) : null;
+    const [retrieval, references, lexicalDocuments, evidence, chapterHits] = await Promise.all([
       db.withDistancePool(reader, pool => distance.searchDistanceCorpus(pool, { query: question, limit, sourceType: scope }), { keepWarm: true }),
       db.searchReferenceIndex(reader, question, null, limit, scope),
+      sort === 'relevance' ? db.withDistancePool(reader, pool => searchWebsiteDocuments(pool, {
+        question, sourceType: scope, languages: [...allowedLanguages],
+      }), { keepWarm: true }).catch(error => {
+        console.warn('Website document search unavailable', sanitizeError(error));
+        return [];
+      }) : [],
+      sort === 'relevance' && canUseVectorDistance(question)
+        ? searchSemanticEvidence(question, scope, status.corpus, limit, { includeDistances: true, languages: allowedLanguages }).catch(error => {
+          console.warn('Website distance evidence unavailable', sanitizeError(error));
+          return null;
+        }) : null,
+      chapter ? db.withDistancePool(reader, pool => searchWebsiteChapterReference(pool, chapter, [...allowedLanguages]),
+        { keepWarm: true }).catch(error => {
+        console.warn('Website chapter lookup unavailable', sanitizeError(error));
+        return [];
+      }) : [],
     ]);
     response = retrieval;
     candidates = mixDistanceWebsiteResults(response.matches.filter(item => matchesSourceType(scope, item)), references, question, limit);
+    documents = [...chapterHits, ...lexicalDocuments];
+    distanceEvidence = evidence;
   } else {
-    const corpus = status.corpus;
-    const identity = await ollama.getModelIdentity({ baseUrl: ollamaBaseUrl, model });
-    if (!corpus.embeddingModelDigest || identity.digest !== corpus.embeddingModelDigest) throw new Error('The embedding model has changed. Rebuild the index.');
-    [vector] = await ollama.embedTexts({ baseUrl: ollamaBaseUrl, model, keepAlive: '30m', timeoutMs: 20000, maxAttempts: 1,
-      texts: [buildQueryEmbeddingText(question, { model, formatVersion: corpus.embeddingFormatVersion })] });
-    if (vector.length !== Number(corpus.embeddingDimension)) throw new Error('Search embedding dimension mismatch');
-    const { rows } = await db.searchPassageIndex(reader, vector, buildLexicalQuery(question, { expandSpiritual: true }), limit * 12, question, scope);
-    const scoped = rows.filter(item => matchesSourceType(scope, item));
-    response = buildSearchResponse(rerankPassageMatches(scoped, question, limit, 0.49), 0.49, question);
-    const references = !response.strongMatch || response.matches.length < limit
-      ? await db.searchReferenceIndex(reader, question, vector, limit, scope) : [];
-    candidates = mixSemanticWebsiteResults(response.matches, references, response.strongMatch, limit);
+    ({ response, candidates } = await searchSemanticEvidence(question, scope, status.corpus, limit));
   }
-  if (!candidates.length) return { ready: true, results: [], strongMatch: false, rankingProfile: response.rankingProfile };
+  const additional = distanceEvidence ? [...distanceEvidence.candidates, ...distanceEvidence.vectors.answer, ...distanceEvidence.vectors.question] : [];
+  const ids = [...new Set([...candidates, ...documents, ...additional].map(item => item.sourceId))];
+  if (!ids.length) return { ready: true, results: [], strongMatch: false, rankingProfile: response.rankingProfile };
   const { rows: valid } = await db.withDistancePool(reader, pool => pool.query(`
     SELECT r.source_id, r.question, r.answer, r.metadata, l.href FROM semantic_qa.records r
     JOIN semantic_source.usp_live_documents l ON l.source_table=r.metadata->>'source_table'
       AND l.origin=r.metadata->>'original_record_id' AND l.source_revision=r.metadata->>'source_revision'
     WHERE r.source_id=ANY($1::text[])
-  `, [candidates.map(item => item.sourceId)]), { keepWarm: true });
-  const sources = new Map(valid.map(row => [row.source_id, row]));
-  const allowedLanguages = new Set(languages.map(language => language.toLowerCase()));
-  const results = candidates.flatMap(item => {
-    const source = sources.get(item.sourceId);
-    if (!source) return [];
+  `, [ids]), { keepWarm: true });
+  const sources = new Map();
+  for (const source of valid) {
     const metadata = source.metadata;
     const displayType = metadata.source_type === 'blog' ? 'discourse' : metadata.source_type;
-    if (type !== 'all' && type !== displayType) return [];
-    if (allowedLanguages.size && !allowedLanguages.has(metadata.language.toLowerCase())) return [];
+    if (type !== 'all' && type !== displayType) continue;
+    if (allowedLanguages.size && !allowedLanguages.has(String(metadata.language || '').toLowerCase())) continue;
     const date = metadata.record_date?.slice(0, 10);
-    if ((dateFrom && (!date || date < dateFrom)) || (dateTo && (!date || date > dateTo))) return [];
+    if ((dateFrom && (!date || date < dateFrom)) || (dateTo && (!date || date > dateTo))) continue;
+    sources.set(source.source_id, { source, displayType, date });
+  }
+
+  const eligible = item => sources.has(item.sourceId);
+  const lexical = candidates.filter(eligible);
+  const lexicalDocuments = documents.filter(eligible);
+  const supportedDistance = distanceEvidence?.response.acceptedMatch && eligible(distanceEvidence.response.acceptedMatch);
+  const ranked = distanceEvidence ? rankWebsiteDistance({
+    lexical, documents: lexicalDocuments, semantic: distanceEvidence.candidates.filter(eligible),
+    vectors: { answer: distanceEvidence.vectors.answer.filter(eligible), question: distanceEvidence.vectors.question.filter(eligible) },
+    strongMatch: supportedDistance, limit,
+  }) : mergeWebsiteDocumentResults(lexical, lexicalDocuments, limit);
+  const results = ranked.map(item => {
+    const { source, displayType, date } = sources.get(item.sourceId);
+    const metadata = source.metadata;
     const passage = item.passageOffset || item.matchedPassages?.[0];
-    const excerpt = passage && source.answer.slice(passage.start, passage.end) === passage.text
-      ? passage.text : (item.referenceOnly ? source.answer.slice(0, 450) : null);
-    return [{ id: metadata.original_record_id, parentId: metadata.parent_id, sourceId: item.sourceId,
+    const literalStart = item.nativeLiteral ? source.answer.indexOf(item.nativeLiteral) : -1;
+    let excerpt = null;
+    if (passage && source.answer.slice(passage.start, passage.end) === passage.text) excerpt = passage.text;
+    else if (literalStart >= 0) excerpt = source.answer.slice(Math.max(0, literalStart - 120), literalStart + 330);
+    else if (item.referenceOnly || item.documentLexical) excerpt = source.answer.slice(0, 450);
+    return { id: metadata.original_record_id, parentId: metadata.parent_id, sourceId: item.sourceId,
       title: source.question, href: source.href, slug: source.href.split('/').at(-1), type: displayType, excerpt,
-      match_location: excerpt ? 'content' : 'title', date, rank: item.score || item.relevanceScore || 0 }];
+      match_location: excerpt ? 'content' : 'title', date, rank: item.score || item.relevanceScore || 0 };
   });
   if (sort !== 'relevance') results.sort((a, b) => ((a.date || '').localeCompare(b.date || '')) * (sort === 'newest' ? -1 : 1));
-  return { ready: true, results: results.slice(0, limit), rankingProfile: response.rankingProfile,
+  return { ready: true, results: results.slice(0, limit), rankingProfile: supportedDistance ? 'distance-hybrid' : response.rankingProfile,
     strongMatch: results.some(item => item.sourceId === response.acceptedMatch?.sourceId && item.excerpt) };
 }
 

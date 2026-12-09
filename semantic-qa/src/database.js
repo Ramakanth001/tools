@@ -2297,6 +2297,7 @@ async function getAnswerUnits(connection, references) {
 }
 
 module.exports = {
+  countInvalidVerbatimPassages,
   connectionToPoolConfig,
   buildTextPhraseQueries,
   createPool,

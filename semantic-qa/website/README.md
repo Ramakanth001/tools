@@ -1,9 +1,8 @@
 # USP website search
 
 USP-Next serves Advanced Distance Search and Semantic Search through its existing
-`/api/search` route. The API calls this private service. Distance uses the
-Semantic QA lexical engine. Semantic uses the same passage retrieval, reranking,
-and embedding model as Semantic QA.
+`/api/search` route. The API calls this private service. Semantic uses the same
+passage retrieval, reranking, and embedding model as Semantic QA.
 
 The website's PostgreSQL database contains all three schemas. `public` owns the
 application content. `semantic_source.corpus_documents` contains the searchable
@@ -12,13 +11,22 @@ passages, discovery vectors, and search indexes. The service's writer role has
 read access to the relevant application tables. The reader role reads the index
 and the public eligibility view.
 
+Advanced Distance Search combines lexical passage ranking with whole-document
+phrase matches and distances to indexed answers and questions. A grounded
+semantic match enables broader retrieval. Weak semantic evidence leaves the
+lexical order in place. Quoted wording and numbered references use their
+dedicated lexical paths. Named series chapters resolve from the published
+series and its chapter order. The existing index and embedding model support
+these changes. Deploying this ranking upgrade does not require a rebuild.
+
 ## Admin operations
 
 Open **Admin → Database Operations → Search → Website search index**. Use **Sync changes**
 after publishing or editing content. It compares content hashes, removes
 ineligible entries, and reuses existing vectors for unchanged inputs. Use
 **Verify hashes** to recompute both links in the chain, compare document counts
-and SHA-256 digests, and check index relationships. Use **Full rebuild** for a
+and SHA-256 digests, check source aliases, and verify that passages and citations
+match the source text. Use **Full rebuild** for a
 new model or retrieval schema. The rebuild stages its work before replacing the
 active index. Search results also check the current website row and revision,
 so an unpublished or edited result stops appearing before the next sync.
@@ -38,3 +46,21 @@ so an unpublished or edited result stops appearing before the next sync.
 4. To revert central search while retaining the index, set
    `USP_SEARCH_ENABLED=false` and redeploy the website. The admin service stays
    available for repair and verification.
+
+## Comparing search quality across sites
+
+Run `node semantic-qa/benchmark/auditWebsiteSearchByAnswer.js CONTENT_DIRECTORY [RANK_DIRECTORY] [DETAIL_FILE]`
+from the tools repository root. `CONTENT_DIRECTORY` contains:
+
+- `queries.json` with a `cases` array of `{key, query, targets, shouldAbstain}` benchmark entries.
+- `legacy-target-bodies.jsonl` and `legacy-bodies.jsonl` with `{key, title, body}` rows keyed by legacy source ID. Live bodies take precedence over archived targets.
+- `usp-published-bodies.jsonl` with `{id, origin, title, body}` rows from the published website projection.
+
+`RANK_DIRECTORY` defaults to `CONTENT_DIRECTORY`. It contains the `legacy.jsonl`, `distance.jsonl`, and `semantic.jsonl` response logs with `{key, status, results}` rows. Legacy hits include `type` and `tableId`. USP hits include `sourceId` or `id`.
+
+The scorer verifies labeled answer bodies using shared sequences of six words.
+IDs resolve results to bodies. Titles are used only to count confirmed matches
+with different titles. The shared-corpus score requires a confirmed published
+USP match. Paired scores include successful responses from both advanced engines.
+Heavily edited and short answers may require manual review. Keep body exports
+and response logs out of source control.

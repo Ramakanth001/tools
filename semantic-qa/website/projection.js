@@ -8,27 +8,29 @@ const routes = {
 };
 const published = alias => `${alias}.published IS TRUE AND ${alias}.archived IS NOT TRUE
   AND ${alias}.deleted_at IS NULL AND ${alias}.slug ~ '^[[:alnum:]_-]+$' AND ${alias}.slug NOT ILIKE '%to-be-deleted%'`;
+const noChapter = 'NULL::text AS series_title, NULL::text AS series_part, NULL::int AS chapter_number';
 
 const catalog = [
   ...Object.entries(routes).map(([table, path]) => `SELECT '${table}'::text AS source_table, a.id::text AS origin,
     ${table === 'songs' ? `'${path}'::text` : `'${path}' || a.slug`} AS href, a.id::text AS parent_id,
-    md5(a.xmin::text${table === 'songs' ? ` || ':' || coalesce((SELECT string_agg(l.xmin::text, ',' ORDER BY l.id) FROM public."tblLyrics" l WHERE a.id::text='d7846a79-16b4-414d-a6f7-8bae6eec6a2b'), '')` : ''}) AS source_revision
+    md5(a.xmin::text${table === 'songs' ? ` || ':' || coalesce((SELECT string_agg(l.xmin::text, ',' ORDER BY l.id) FROM public."tblLyrics" l WHERE a.id::text='d7846a79-16b4-414d-a6f7-8bae6eec6a2b'), '')` : ''}) AS source_revision,
+    ${noChapter}
     FROM public.${table} a WHERE ${published('a')}`),
   `SELECT 'qna_questions', c.id::text,
     CASE WHEN c.slug ~ '^[[:alnum:]_-]+$' AND c.slug NOT ILIKE '%to-be-deleted%' THEN '/qa/' || c.slug
       ELSE '/qa/' || p.slug || '?mode=reading&question=' || c.order_index::text END,
-    p.id::text, md5(concat_ws(':', c.xmin::text, p.xmin::text))
+    p.id::text, md5(concat_ws(':', c.xmin::text, p.xmin::text)), ${noChapter}
     FROM public.qna_questions c JOIN public.qna p ON p.id=c.qna_id WHERE ${published('p')}`,
-  `SELECT 'qna_entries', c.id::text, '/qa/' || p.slug, p.id::text, md5(concat_ws(':', c.xmin::text, p.xmin::text))
+  `SELECT 'qna_entries', c.id::text, '/qa/' || p.slug, p.id::text, md5(concat_ws(':', c.xmin::text, p.xmin::text)), ${noChapter}
     FROM public.qna_entries c JOIN public.qna p ON p.id=c.collection_id WHERE ${published('p')}`,
   `SELECT 'content_chapters', c.id::text, '/series/' || p.slug || '/chapter/' || c.slug, p.id::text,
-    md5(concat_ws(':', c.xmin::text, p.xmin::text, part.xmin::text, v.revision))
+    md5(concat_ws(':', c.xmin::text, p.xmin::text, part.xmin::text, v.revision)), p.title, part.title, c.order_index + 1
     FROM public.content_chapters c JOIN public.series p ON p.id=c.content_id
     LEFT JOIN public.content_parts part ON part.id=c.part_id
     LEFT JOIN LATERAL (SELECT string_agg(verse.xmin::text, ',' ORDER BY verse.id) AS revision
       FROM public.content_verses verse WHERE verse.chapter_id=c.id AND verse.content_type='series' AND verse.content_id=p.id) v ON true
     WHERE c.content_type='series' AND c.slug ~ '^[[:alnum:]_-]+$' AND ${published('p')}`,
-  `SELECT 'playlists', a.id::text, '/playlist/' || a.id::text, a.id::text, md5(a.xmin::text)
+  `SELECT 'playlists', a.id::text, '/playlist/' || a.id::text, a.id::text, md5(a.xmin::text), ${noChapter}
     FROM public.playlists a WHERE a.is_active IS TRUE`,
 ].join('\nUNION ALL\n');
 
