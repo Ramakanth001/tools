@@ -69,12 +69,16 @@ async function inspect(client) {
         (SELECT count(*)::int FROM semantic_qa.source_aliases a WHERE NOT EXISTS
           (SELECT FROM semantic_qa.records r WHERE r.source_id=a.source_id)
           OR (a.answer_unit_id IS NOT NULL AND NOT EXISTS
-            (SELECT FROM semantic_qa.answer_units u WHERE u.source_id=a.source_id AND u.answer_unit_id=a.answer_unit_id))) AS "invalidAliases"
+            (SELECT FROM semantic_qa.answer_units u WHERE u.source_id=a.source_id AND u.answer_unit_id=a.answer_unit_id))) AS "invalidAliases",
+        (SELECT count(*)::int FROM semantic_source.corpus_documents d
+          CROSS JOIN LATERAL jsonb_array_elements_text(d.legacy_aliases) AS legacy(alias_id)
+          WHERE NOT EXISTS (SELECT FROM semantic_qa.source_aliases a
+            WHERE a.alias_id=legacy.alias_id AND a.source_id=d.document_id)) AS "unmappedSourceAliases"
     `);
     const invalidCitations = await db.countInvalidVerbatimPassages(client);
     integrity = { ...counts, invalidHashes, invalidCitations,
       matches: !invalidHashes && !invalidCitations && !counts.missingDiscovery && !counts.orphanPassages
-        && !counts.orphanUnits && !counts.orphanDiscovery && !counts.invalidAliases };
+        && !counts.orphanUnits && !counts.orphanDiscovery && !counts.invalidAliases && !counts.unmappedSourceAliases };
   }
   return { source: compare(expected, actual), index: compare(actual, indexed), integrity };
 }
