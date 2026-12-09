@@ -65,10 +65,16 @@ async function inspect(client) {
         (SELECT count(*)::int FROM semantic_qa.answer_units u LEFT JOIN semantic_qa.records r
           ON u.source_id=r.source_id WHERE r.source_id IS NULL) AS "orphanUnits",
         (SELECT count(*)::int FROM semantic_qa.discovery_passages d LEFT JOIN semantic_qa.records r
-          ON d.source_id=r.source_id WHERE r.source_id IS NULL) AS "orphanDiscovery"
+          ON d.source_id=r.source_id WHERE r.source_id IS NULL) AS "orphanDiscovery",
+        (SELECT count(*)::int FROM semantic_qa.source_aliases a WHERE NOT EXISTS
+          (SELECT FROM semantic_qa.records r WHERE r.source_id=a.source_id)
+          OR (a.answer_unit_id IS NOT NULL AND NOT EXISTS
+            (SELECT FROM semantic_qa.answer_units u WHERE u.source_id=a.source_id AND u.answer_unit_id=a.answer_unit_id))) AS "invalidAliases"
     `);
-    integrity = { ...counts, invalidHashes,
-      matches: !invalidHashes && !counts.missingDiscovery && !counts.orphanPassages && !counts.orphanUnits && !counts.orphanDiscovery };
+    const invalidCitations = await db.countInvalidVerbatimPassages(client);
+    integrity = { ...counts, invalidHashes, invalidCitations,
+      matches: !invalidHashes && !invalidCitations && !counts.missingDiscovery && !counts.orphanPassages
+        && !counts.orphanUnits && !counts.orphanDiscovery && !counts.invalidAliases };
   }
   return { source: compare(expected, actual), index: compare(actual, indexed), integrity };
 }

@@ -23,7 +23,8 @@ Open **Admin → Database Operations → Search → Website search index**. Use 
 after publishing or editing content. It compares content hashes, removes
 ineligible entries, and reuses existing vectors for unchanged inputs. Use
 **Verify hashes** to recompute both links in the chain, compare document counts
-and SHA-256 digests, and check index relationships. Use **Full rebuild** for a
+and SHA-256 digests, check source aliases, and verify that passages and citations
+match the source text. Use **Full rebuild** for a
 new model or retrieval schema. The rebuild stages its work before replacing the
 active index. Search results also check the current website row and revision,
 so an unpublished or edited result stops appearing before the next sync.
