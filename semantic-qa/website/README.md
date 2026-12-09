@@ -1,9 +1,8 @@
 # USP website search
 
 USP-Next serves Advanced Distance Search and Semantic Search through its existing
-`/api/search` route. The API calls this private service. Distance uses the
-Semantic QA lexical engine. Semantic uses the same passage retrieval, reranking,
-and embedding model as Semantic QA.
+`/api/search` route. The API calls this private service. Semantic uses the same
+passage retrieval, reranking, and embedding model as Semantic QA.
 
 The website's PostgreSQL database contains all three schemas. `public` owns the
 application content. `semantic_source.corpus_documents` contains the searchable
@@ -12,10 +11,13 @@ passages, discovery vectors, and search indexes. The service's writer role has
 read access to the relevant application tables. The reader role reads the index
 and the public eligibility view.
 
-Advanced Distance Search combines passage ranking with whole-document phrase evidence
-across the title, question context, and answer. Exact title matches can lead, while
-the strongest passage keeps precedence for other searches. The document channel uses
-the existing PostgreSQL index and the same publication checks.
+Advanced Distance Search combines lexical passage ranking with whole-document
+phrase matches and distances to indexed answers and questions. A grounded
+semantic match enables broader retrieval. Weak semantic evidence leaves the
+lexical order in place. Quoted wording and numbered references use their
+dedicated lexical paths. Named series chapters resolve from the published
+series and its chapter order. The existing index and embedding model support
+these changes. Deploying this ranking upgrade does not require a rebuild.
 
 ## Admin operations
 

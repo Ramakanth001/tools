@@ -1,10 +1,10 @@
-const { buildLexicalQuery, explicitlyQuotedPhrases, requestsLiteralQuote } = require('../src/core');
-const { isNumberedReferenceLookup } = require('../src/distanceEnglishBody');
+const { buildLexicalQuery } = require('../src/core');
 const { sourceTypePredicate } = require('../src/sourceScope');
 const { foldDiacritics } = require('../src/spiritualEquivalents');
+const { isWebsiteNumberedReference, requiresWebsiteLiteralLookup } = require('./distanceRanking');
 
 function documentQuery(question) {
-  if (explicitlyQuotedPhrases(question).length || requestsLiteralQuote(question) || isNumberedReferenceLookup(question)) return null;
+  if (requiresWebsiteLiteralLookup(question) || isWebsiteNumberedReference(question)) return null;
   const surface = question.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu) || [];
   const tokens = [...new Set(buildLexicalQuery(question).split(' OR ').filter(Boolean))].slice(0, 24);
   if (tokens.length < 2) return null;
